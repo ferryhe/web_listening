@@ -1,5 +1,6 @@
+from contextlib import closing
 from datetime import datetime, timezone
-from pathlib import Path
+import json
 
 import pytest
 import yaml
@@ -9,6 +10,7 @@ from web_listening.blocks.storage import Storage
 from web_listening.models import (
     CrawlRun,
     CrawlScope,
+    DirectoryEntry,
     PageSnapshot,
     Site,
     FileObservation,
@@ -48,7 +50,10 @@ def history(tmp_path):
     )
     runs = []
 
-    def add(links, *, file_url=None, page_url=ROOT, content_hash=None):
+    def add(
+        links, *, file_url=None, page_url=ROOT, content_hash=None,
+        raw_html="", directory_entries=None,
+    ):
         run = storage.add_crawl_run(
             CrawlRun(
                 scope_id=scope.id,
@@ -73,8 +78,11 @@ def history(tmp_path):
                 attempt_id=attempt.attempt_id,
                 captured_at=NOW,
                 content_hash=content_hash or str(run.id),
+                raw_html=raw_html,
                 final_url=page_url,
+                status_code=200 if raw_html else None,
                 links=links,
+                directory_entries=directory_entries,
             )
         )
         storage.upsert_tracked_page(
@@ -150,6 +158,201 @@ def test_producer_first_bootstrap_items_are_existing(history):
     result = export(add([ROOT + "a"], file_url=ROOT + "a.pdf"))["discovered_items"]
     assert len(result) == 2
     assert all(item["status"] == item["item_state"] == "existing" for item in result)
+
+
+def test_legacy_database_html_can_supply_the_prior_directory_evidence(history):
+    add, export, storage = history
+    target = ROOT + "report?year=2025&edition=june"
+    original = DirectoryEntry(target_url=target, anchor_text="Report", heading_path=[])
+    escaped = target.replace("&", "&amp;")
+    legacy = add([target], raw_html=f'<main><a href="{escaped}">Report</a></main>')
+    before = export(legacy)
+    storage.conn.execute("ALTER TABLE page_snapshots DROP COLUMN directory_entries")
+    with closing(Storage(storage.db_path)) as migrated:
+        prior, = migrated.list_page_snapshots_for_run(legacy.scope_id, legacy.id)
+        assert prior.directory_entries is None
+        assert "&amp%3Bedition" in prior.raw_html
+        assert prior.links == [target]
+
+    after = export(legacy)
+    assert after["discovered_items"] == before["discovered_items"]
+    assert "directory_entries" not in after["extensions"]
+    current = add(
+        [target],
+        directory_entries=[original, original.model_copy(update={"anchor_text": "中文摘要"})],
+    )
+    manifest = export(current)
+    assert len(manifest["discovered_items"]) == 1
+    rows = manifest["extensions"]["directory_entries"]
+    assert len(rows) == 2 and {row["target_url"] for row in rows} == {target}
+    assert {row["anchor_text"]: row["item_state"] for row in rows} == {
+        "Report": "existing",
+        "中文摘要": "new",
+    }
+    assert {row["prior_snapshot_id"] for row in rows} == {prior.id}
+
+
+@pytest.mark.parametrize("component_separator", ["?", "#"], ids=["query", "fragment"])
+def test_legacy_directory_comparison_declines_ambiguous_alias(history, component_separator):
+    add, export, _ = history
+    target = ROOT + f"report{component_separator}year=2025&edition=june"
+    literal = target.replace("&", "&amp%3B")
+    escaped = target.replace("&", "&amp;")
+    add([target], raw_html=f'<main><a href="{escaped}">Older report</a></main>')
+    legacy = add(
+        [target, literal],
+        raw_html=(
+            f'<main><a href="{escaped}">Report</a>'
+            f'<a href="{literal}">Other report</a></main>'
+        ),
+    )
+    current = add(
+        [target, literal],
+        directory_entries=[
+            DirectoryEntry(target_url=target, anchor_text="Report", heading_path=[]),
+            DirectoryEntry(target_url=literal, anchor_text="Other report", heading_path=[]),
+        ],
+    )
+
+    assert {
+        row["url"]: row["item_state"] for row in export(legacy)["discovered_items"]
+    } == {target: "existing", literal: "new"}
+    rows = export(current)["extensions"]["directory_entries"]
+    assert {row["target_url"] for row in rows} == {target, literal}
+    assert all(
+        row["item_state"] == "existing" and row["prior_run_id"] is None for row in rows
+    )
+
+
+@pytest.mark.parametrize(("escape", "spelling"), [("&#38;", "38%3B"), ("&#x26;", "x26%3B")])
+def test_legacy_directory_comparison_declines_numeric_literal_collision(history, escape, spelling):
+    add, export, _ = history
+    prefix = ROOT + "report?year=2025"
+    target = prefix + "&edition=june"
+    literal = prefix + f"#{spelling}edition=june"
+    add(
+        [target, literal],
+        raw_html=(
+            f'<main><a href="{prefix}{escape}edition=june">Report</a>'
+            f'<a href="{literal}">Other report</a></main>'
+        ),
+    )
+    current = add(
+        [target, literal],
+        directory_entries=[
+            DirectoryEntry(target_url=target, anchor_text="Report", heading_path=[]),
+            DirectoryEntry(target_url=literal, anchor_text="Other report", heading_path=[]),
+        ],
+    )
+
+    rows = export(current)["extensions"]["directory_entries"]
+    assert {row["target_url"] for row in rows} == {target, literal}
+    assert all(
+        row["item_state"] == "existing" and row["prior_snapshot_id"] is None
+        for row in rows
+    )
+
+
+def test_old_directory_entries_without_context_remain_readable_and_conservative(history):
+    add, export, storage = history
+    target = ROOT + "bulletin"
+    entry = DirectoryEntry(target_url=target, anchor_text="Bulletin", heading_path=[])
+    legacy = add([target], directory_entries=[entry])
+    storage.conn.execute(
+        "UPDATE page_snapshots SET directory_entries = ? WHERE run_id = ?",
+        (json.dumps([entry.model_dump(exclude={"context_text"})]), legacy.id),
+    )
+    old_row, = export(legacy)["extensions"]["directory_entries"]
+    assert "context_text" not in old_row
+
+    june = entry.model_copy(update={"context_text": "June 2025"})
+    july = entry.model_copy(update={"context_text": "July 2025"})
+    complete = add([target], directory_entries=[june, july])
+    complete_rows = export(complete)["extensions"]["directory_entries"]
+    assert {row["context_text"]: row["item_state"] for row in complete_rows} == {
+        "June 2025": "existing", "July 2025": "existing",
+    }
+
+    next_run = add([target], directory_entries=[june])
+    next_rows = export(next_run)["extensions"]["directory_entries"]
+    assert {row["context_text"]: row["item_state"] for row in next_rows} == {
+        "June 2025": "existing", "July 2025": "missing",
+    }
+    assert export(complete)["extensions"]["directory_entries"] == complete_rows
+    assert export(legacy)["extensions"]["directory_entries"] == [old_row]
+
+
+def test_legacy_xhtml_relative_evidence_preserves_a_recorded_url_conflict(history):
+    add, export, _ = history
+    recorded = ROOT + "report?year=2025&edition=june"
+    relative = "/report?year=2025#38%3Bedition=june"
+    literal = ROOT.rstrip("/") + relative
+    add(
+        [recorded],
+        raw_html=(
+            '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml">'
+            f'<head><link href="{recorded.replace("&", "&amp;")}"/></head>'
+            f'<body><a href="{relative}">Report</a></body></html>'
+        ),
+    )
+    entry = DirectoryEntry(target_url=literal, anchor_text="Report", heading_path=[])
+    current = add(
+        [recorded],
+        directory_entries=[entry, entry.model_copy(update={"anchor_text": "Chinese summary"})],
+    )
+    rows = export(current)["extensions"]["directory_entries"]
+    assert {row["target_url"] for row in rows} == {literal}
+    assert all(
+        row["item_state"] == "existing" and row["prior_snapshot_id"] is None
+        for row in rows
+    )
+
+
+def test_old_directory_locations_without_reliable_heading_are_conservative(history):
+    add, export, storage = history
+    target = ROOT + "bulletin"
+    old = DirectoryEntry(target_url=target, anchor_text="Bulletin", heading_path=["July"])
+    legacy = add([target], directory_entries=[old])
+    storage.conn.execute(
+        "UPDATE page_snapshots SET directory_entries = ? WHERE run_id = ?",
+        (
+            json.dumps([old.model_dump(exclude={"identity_heading_path", "occurrences"})]),
+            legacy.id,
+        ),
+    )
+    old_row, = export(legacy)["extensions"]["directory_entries"]
+    assert old_row["heading_path"] == ["July"]
+    assert old_row["identity_heading_path"] == []
+
+    current = old.model_copy(update={"heading_path": ["June"], "identity_heading_path": ["June"]})
+    translated = current.model_copy(update={"anchor_text": "Chinese summary"})
+    run = add([target], directory_entries=[current, translated])
+    rows = export(run)["extensions"]["directory_entries"]
+    assert {row["anchor_text"]: row["item_state"] for row in rows} == {
+        "Bulletin": "existing", "Chinese summary": "new",
+    }
+    assert export(legacy)["extensions"]["directory_entries"] == [old_row]
+
+
+def test_multiple_supported_heading_choices_are_preserved_without_electing_one(history):
+    add, export, _ = history
+    target = ROOT + "bulletin"
+    june = DirectoryEntry(
+        target_url=target, anchor_text="Bulletin",
+        heading_path=["June"], identity_heading_path=["June"],
+    )
+    july = june.model_copy(update={"heading_path": ["July"], "identity_heading_path": ["July"]})
+    add([target], directory_entries=[june, july])
+    ambiguous = june.model_copy(update={
+        "heading_path": ["July June"],
+        "identity_heading_path": [],
+        "identity_heading_choices": [["June", "July"]],
+    })
+    run = add([target], directory_entries=[ambiguous])
+    row, = export(run)["extensions"]["directory_entries"]
+    assert row["item_state"] == "existing"
+    assert row["identity_heading_path"] == []
+    assert row["locations"] == [{"heading_path": ["July June"], "occurrences": 1}]
 
 
 def test_producer_increment_new_items_have_new_status(history):

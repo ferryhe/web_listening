@@ -468,6 +468,44 @@ web-listening export-manifest --scope-path "$SCOPE_PATH"
 
 Use `web-listening COMMAND --help` for complete options. The lower-level `tools/*.py` programs remain compatibility/developer wrappers, not a second product authority.
 
+### Directory entry changes
+
+The `web-listening-manifest.v1` JSON can include `extensions.directory_entries` for the selected run. Each row records a labeled HTTP(S) link from a successfully captured directory page. The URL items in `discovered_items` keep their existing identity and format. A target can have multiple directory rows with different labels, parent pages, or clearly established contexts.
+
+An entry ID uses the parent page, target URL, anchor text, reliable `identity_heading_path`, and any local context within the stored scope. Reliable headings come from headings directly attached to a semantic region or directly followed by their own list within the same container. Ordinary wrappers provide location evidence. The `locations` array records every distinct observed heading path and its occurrence count, and `heading_path` gives the first path in that array. Whitespace in visible labels and headings is normalized, including HTML line breaks and ordinary block boundaries. The projection accounts for the `hidden` attribute and inline `display: none` and `visibility: hidden` declarations. Publication dates and translation identity can be checked separately against the original source.
+
+For location evidence, a wrapper with one title and optional introductory paragraphs can describe its immediately following visible list. Card titles stay local to their own blocks. A linked item heading supplies labels for its individual anchors, and independent heading text can identify its other links. An explicit region or list heading retains its visible wording when a title fragment is linked. The reliable title skips same-page permalink decorations. When a heading offers several possible titles, the full wording stays in the location evidence. An existing entry can keep its reliable heading if exactly one comparable prior identity matches the current title choices. A clearly replaced title remains a change even when the heading link keeps the same URL.
+
+For lists where an emphasized line between visible line breaks follows a group of links, the manifest includes the line's wording as optional `context_text` for those links. Links can share a line or sit on consecutive lines in the same item. Visible body text ends the group. This text distinguishes entries that otherwise have the same target, label, and reliable heading path. The comparison matches unchanged rows first, including rows without context. If a remaining row lacks context and could correspond to a remaining row with the same target and label on the other side, the comparison reports the observed entries as existing. The [SOA-style bulletin sample](tests/fixtures/directory_entries_soa_periods.html) shows how June and July can carry the same title and link.
+
+The first comparable capture of a parent lists its entries as `existing`. Later captures compare with that parent's preceding comparable HTML or XHTML snapshot. Captured media types allow HTML with leading text and identify historical RSS and plain-text captures to skip. XML-declared XHTML retains its historical URL view, including documents with a byte order mark, while its directory evidence comes from the page's anchors. An entry absent from the preceding capture is `new`, a continuing one is `existing`, and a removed entry is `missing`. A missing row points to the current snapshot that establishes absence and the prior snapshot containing the link. Older URL-only snapshots remain readable. Saved HTML can supply prior entry evidence when its labeled links agree with the snapshot's saved URLs. For legacy XHTML XML views, saved relative anchors also supply evidence by resolving against the captured parent URL. Ambiguous evidence starts a new baseline for that parent. The optional extension may be absent from older manifests and runs with no directory evidence.
+
+Use the run ID from `bootstrap-scope` or `run-scope` to replay a specific comparison. The `--json` flag prints the export job result, and the manifest itself is saved at `--manifest-json-path`.
+
+```bash
+web-listening export-manifest --scope-path "$SCOPE_PATH" --run-id 3 \
+  --manifest-json-path directory-run-3.json --json
+jq '.extensions.directory_entries[]? | select(.item_state == "new") |
+    {parent_url, target_url, anchor_text, heading_path, item_state,
+     run_id, snapshot_id, prior_run_id, prior_snapshot_id}' directory-run-3.json
+```
+
+The offline replay of the [baseline](tests/fixtures/directory_entries_a.html) and [updated directory](tests/fixtures/directory_entries_b.html) yields one new row. The short samples model the SOA directory pattern with example URLs.
+
+```json
+{
+  "parent_url": "https://example.com/directory",
+  "target_url": "https://example.com/reports/greater-china",
+  "anchor_text": "New Translation Available!",
+  "heading_path": ["AI Research Reports", "July 2025"],
+  "item_state": "new",
+  "run_id": 3,
+  "snapshot_id": 5,
+  "prior_run_id": 2,
+  "prior_snapshot_id": 3
+}
+```
+
 ## Full CLI inventory
 
 ### One-off exploration

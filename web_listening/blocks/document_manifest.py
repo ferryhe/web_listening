@@ -1,21 +1,40 @@
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from importlib import metadata
+from urllib.parse import SplitResult, urlsplit
 
-from web_listening.blocks.acquisition_evidence import load_acquisition_evidence, persisted_acquisition_evidence
-from web_listening.blocks.monitor_scope_planner import MonitorScopePlan, load_monitor_scope_plan
+from web_listening.blocks.acquisition_evidence import (
+    load_acquisition_evidence,
+    persisted_acquisition_evidence,
+)
+from web_listening.blocks.acquisition_gateway import redact_persisted_value
+from web_listening.blocks.diff import (
+    compute_diff,
+    extract_page_links,
+    find_document_links,
+    find_new_links,
+)
+from web_listening.blocks.monitor_scope_planner import load_monitor_scope_plan
 from web_listening.blocks.scope_lookup import find_scope_for_plan
 from web_listening.blocks.section_discovery import render_yaml
 from web_listening.blocks.storage import Storage
-from web_listening.blocks.diff import compute_diff, find_document_links, find_new_links
 from web_listening.config import settings
-from web_listening.models import CrawlRun, CrawlScope, Document, FileObservation, Site
+from web_listening.models import (
+    CrawlRun,
+    DirectoryEntry,
+    Document,
+    FileObservation,
+    PageSnapshot,
+    TrackedPage,
+)
 
 SCHEMA_VERSION = "web-listening-manifest.v1"
 
@@ -230,10 +249,12 @@ def _observation_document(
 
 
 def _page_link_items(
-    storage: Storage,
     *,
     scope_id: int,
     run: CrawlRun,
+    snapshots: list[PageSnapshot],
+    history: list[PageSnapshot],
+    pages: dict[int, TrackedPage],
     source_id: str,
     input_paths: list[str],
     extraction_method: str | None,
@@ -244,15 +265,10 @@ def _page_link_items(
     unvisited page (budget, failure, or partial crawl) cannot establish removal.
     Discovery alone is not evidence that the linked body's content changed.
     """
-    snapshots = storage.list_page_snapshots_for_run(scope_id, run.id)
-    history = [
-        s for s in storage.list_scope_page_snapshots(scope_id) if s.run_id < run.id
-    ]
     previous = {}
     for snapshot in sorted(history, key=lambda s: (s.run_id, s.id or 0)):
         previous[snapshot.page_id] = snapshot
     current = {s.page_id: s for s in snapshots}
-    pages = {p.id: p for p in storage.list_tracked_pages(scope_id)}
     prior_links = sorted({link for s in history for link in s.links})
     current_links = sorted({link for s in snapshots for link in s.links})
     new_links = set(find_new_links(prior_links, current_links))
@@ -319,6 +335,256 @@ def _page_link_items(
             # Multiple referring pages still deliver one stable URL item.
             result.setdefault(item["item_id"], item)
     return sorted(result.values(), key=lambda item: item["url"])
+
+
+_LEGACY_NUMERIC_AMP = re.compile(r"(0*38|[xX]0*26)%3[bB]")
+
+
+def _legacy_parameter_matches(captured: str, original: str, *, fragment: bool) -> bool:
+    # Some HTML parsers also consume the semicolonless "&amp" in "&amp%3B".
+    if captured in (original, f"amp%3B{original}", f"%3B{original}") or (
+        original.startswith("amp%3B") and captured == original.removeprefix("amp")
+    ):
+        return True
+    if fragment and captured.startswith("%23"):
+        entity = _LEGACY_NUMERIC_AMP.match(captured, 3)
+        return entity is not None and captured[entity.end():] == original
+    return False
+
+
+def _legacy_url_component_matches(
+    captured: str, original: str, *, fragment: bool = False
+) -> bool:
+    current_parts = captured.split("&")
+    original_parts = original.split("&")
+    return (
+        len(current_parts) == len(original_parts)
+        and current_parts[0] == original_parts[0]
+        and all(
+            _legacy_parameter_matches(current_part, original_part, fragment=fragment)
+            for current_part, original_part in zip(current_parts[1:], original_parts[1:])
+        )
+    )
+
+
+def _legacy_url_matches(captured: SplitResult, original: SplitResult) -> bool:
+    def components_match(candidate: SplitResult) -> bool:
+        return _legacy_url_component_matches(captured.query, candidate.query) and (
+            _legacy_url_component_matches(captured.fragment, candidate.fragment, fragment=True)
+        )
+
+    if components_match(original):
+        return True
+    entity = _LEGACY_NUMERIC_AMP.match(captured.fragment)
+    if entity is None:
+        return False
+
+    # A numeric ampersand in the old raw HTML could start a fragment at its "#".
+    query_parts = original.query.split("&")
+    for index in range(1, len(query_parts)):
+        escaped_query = f"&#{entity[1]};".join(
+            ("&".join(query_parts[:index]), "&".join(query_parts[index:]))
+        )
+        raw_url = original._replace(query=escaped_query).geturl()
+        if components_match(urlsplit(redact_persisted_value(raw_url))):
+            return True
+    return False
+
+
+def _resolve_legacy_directory_entries(
+    snapshot: PageSnapshot, entries: list[DirectoryEntry]
+) -> list[DirectoryEntry] | None:
+    # Old snapshots sanitize their raw HTML and their extracted URLs independently.
+    # In an absolute href, the raw HTML pass can encode "&amp;" as "&amp%3B".
+    targets_by_location = defaultdict(set)
+    for target in snapshot.links:
+        url = urlsplit(target)
+        targets_by_location[url._replace(query="", fragment="")].add(
+            (target, url)
+        )
+
+    result = []
+    for entry in entries:
+        entry = DirectoryEntry.model_validate(redact_persisted_value(entry.model_dump()))
+        url = urlsplit(entry.target_url)
+        matches = {
+            target
+            for target, original in targets_by_location.get(
+                url._replace(query="", fragment=""), ()
+            )
+            if _legacy_url_matches(url, original)
+        }
+        if entry.relative_xhtml_href:
+            # Legacy XML discovery omitted XHTML anchors. A raw relative href
+            # survived absolute URL redaction and resolves against the saved parent.
+            matches.add(entry.target_url)
+        if len(matches) != 1:
+            return None
+        target, = matches
+        result.append(entry.model_copy(update={"target_url": target}))
+    return result
+
+
+type DirectoryEntryKey = tuple[str, str, tuple[str, ...], str]
+
+
+def _missing_directory_context(old: DirectoryEntryKey, new: DirectoryEntryKey) -> bool:
+    old_headings, new_headings = old[2], new[2]
+    common_length = min(len(old_headings), len(new_headings))
+    return old_headings[:common_length] == new_headings[:common_length] and (
+        not old[3] or not new[3] or old[3] == new[3]
+    )
+
+
+def _recorded_page_media_type(storage: Storage, snapshot: PageSnapshot) -> str:
+    attempt = (
+        storage.get_acquisition_attempt(snapshot.attempt_id)
+        if snapshot.attempt_id
+        else None
+    )
+    if attempt is None or not attempt.canonical_json:
+        return ""
+    try:
+        media_type = json.loads(attempt.canonical_json)["result"]["content"]["media_type"]
+    except (KeyError, TypeError, json.JSONDecodeError):
+        return ""
+    return media_type if isinstance(media_type, str) else ""
+
+
+def _directory_entry_items(
+    storage: Storage,
+    current_pages: dict[int, PageSnapshot],
+    history: list[PageSnapshot],
+    pages: dict[int, TrackedPage],
+) -> list[dict]:
+    current = {
+        page_id: snapshot
+        for page_id, snapshot in current_pages.items()
+        if snapshot.directory_entries is not None
+    }
+    if not current:
+        return []
+
+    def parent_url(snapshot: PageSnapshot) -> str:
+        page = pages.get(snapshot.page_id)
+        return redact_persisted_value(page.canonical_url) if page else snapshot.final_url
+
+    history_by_page = defaultdict(list)
+    complete_history = set()
+    for snapshot in sorted(history, key=lambda s: (s.run_id, s.id or 0), reverse=True):
+        if snapshot.page_id not in current or snapshot.page_id in complete_history:
+            continue
+        if snapshot.metadata_json.get("directory_entries_unsupported") is True:
+            continue
+        entries = snapshot.directory_entries
+        if entries is None and snapshot.status_code == 200 and snapshot.raw_html:
+            _, extracted = extract_page_links(
+                snapshot.raw_html,
+                snapshot.final_url or parent_url(snapshot),
+                include_directory_entries=True,
+                content_type=_recorded_page_media_type(storage, snapshot),
+            )
+            if extracted is None:
+                continue
+            entries = _resolve_legacy_directory_entries(snapshot, extracted)
+            if entries is None:
+                # An observed parent with unrecoverable evidence starts a new baseline.
+                complete_history.add(snapshot.page_id)
+                continue
+        if entries is not None:
+            history_by_page[snapshot.page_id].append((snapshot, entries))
+            if not any(entry.identity_heading_choices for entry in entries):
+                complete_history.add(snapshot.page_id)
+
+    def group_locations(
+        entries: list[DirectoryEntry],
+        prior: dict[DirectoryEntryKey, Counter[tuple[str, ...]]],
+    ) -> dict[DirectoryEntryKey, Counter[tuple[str, ...]]]:
+        def entry_key(entry: DirectoryEntry) -> DirectoryEntryKey:
+            return (
+                entry.target_url,
+                entry.anchor_text,
+                tuple(entry.identity_heading_path or []),
+                entry.context_text,
+            )
+
+        keyed = [(entry, entry_key(entry)) for entry in entries]
+        fixed = {key for entry, key in keyed if not entry.identity_heading_choices}
+        reusable = defaultdict(list)
+        if any(entry.identity_heading_choices for entry, _ in keyed):
+            for key in prior.keys() - fixed:
+                reusable[key[0], key[1], key[3]].append(key)
+
+        groups = defaultdict(Counter)
+        for entry, key in keyed:
+            choices = entry.identity_heading_choices
+            if choices:
+                matches = [
+                    previous
+                    for previous in reusable.get((key[0], key[1], key[3]), ())
+                    if len(previous[2]) == len(choices)
+                    and all(label in options for label, options in zip(previous[2], choices))
+                ]
+                if len(matches) == 1:
+                    key = matches[0]
+            groups[key][tuple(entry.heading_path)] += entry.occurrences
+        return groups
+
+    result = []
+    for page_id, snapshot in current.items():
+        parent = parent_url(snapshot)
+        prior = None
+        old: dict[DirectoryEntryKey, Counter[tuple[str, ...]]] = {}
+        for prior, prior_entries in reversed(history_by_page[page_id]):
+            old = group_locations(prior_entries, old)
+        now = group_locations(snapshot.directory_entries, old)
+        # Match shared rows before an unmatched context-free row can obscure a change.
+        old_only_by_label = defaultdict(list)
+        for key in old.keys() - now.keys():
+            old_only_by_label[key[:2]].append(key)
+        ambiguous = set()
+        for key in now.keys() - old.keys():
+            for prior_key in old_only_by_label.get(key[:2], ()):
+                if _missing_directory_context(prior_key, key):
+                    ambiguous.update((prior_key, key))
+        for key in sorted(old.keys() | now.keys()):
+            target, label, headings, context = key
+            state = "existing"
+            locations = now.get(key)
+            if key not in now:
+                if key in ambiguous:
+                    continue
+                state = "missing"
+                locations = old[key]
+            elif prior is not None and key not in old and key not in ambiguous:
+                state = "new"
+            identity = json.dumps(
+                [snapshot.scope_id, parent, key if context else key[:3]], ensure_ascii=False
+            )
+            observed_locations = [
+                {"heading_path": list(path), "occurrences": count}
+                for path, count in sorted(locations.items())
+            ]
+            item = {
+                "entry_id": "entry-" + hashlib.sha256(identity.encode()).hexdigest(),
+                "parent_url": parent,
+                "target_url": target,
+                "anchor_text": label,
+                "heading_path": observed_locations[0]["heading_path"],
+                "identity_heading_path": list(headings),
+                "locations": observed_locations,
+                "item_state": state,
+                "run_id": snapshot.run_id,
+                "snapshot_id": snapshot.id,
+                "prior_run_id": prior.run_id if prior else None,
+                "prior_snapshot_id": prior.id if prior else None,
+            }
+            if context:
+                item["context_text"] = context
+            result.append(item)
+    return sorted(
+        result, key=lambda item: (item["parent_url"], item["target_url"], item["entry_id"])
+    )
 
 
 @dataclass(slots=True)
@@ -536,10 +802,20 @@ def build_web_listening_manifest_v1(
     idempotency_key = f"{source_id}|{plan.scope_fingerprint}|{resolved_run_id}"
     extraction_method = scope.fetch_mode or plan.fetch_mode or None
 
+    snapshots = storage.list_page_snapshots_for_run(scope.id or 0, resolved_run_id)
+    current_pages = {snapshot.page_id: snapshot for snapshot in snapshots}
+    prior_snapshots = [
+        s
+        for s in storage.list_scope_page_snapshots(scope.id or 0)
+        if s.run_id < resolved_run_id
+    ]
+    pages = {p.id: p for p in storage.list_tracked_pages(scope.id or 0)}
     page_items = _page_link_items(
-        storage,
         scope_id=scope.id or 0,
         run=run,
+        snapshots=snapshots,
+        history=prior_snapshots,
+        pages=pages,
         source_id=source_id,
         input_paths=input_paths,
         extraction_method=extraction_method,
@@ -552,11 +828,6 @@ def build_web_listening_manifest_v1(
     previous_files = {}
     for observation in sorted(prior_observations, key=lambda o: (o.run_id, o.id or 0)):
         previous_files[observation.file_id] = observation
-    prior_snapshots = [
-        s
-        for s in storage.list_scope_page_snapshots(scope.id or 0)
-        if s.run_id < resolved_run_id
-    ]
     has_history = bool(prior_observations or prior_snapshots)
     prior_discovered_urls = [
         url for snapshot in prior_snapshots for url in snapshot.links
@@ -656,10 +927,6 @@ def build_web_listening_manifest_v1(
 
     # A missing file is established only by another observation of its parent
     # page. Mutable tracked-file activity flags cannot describe a historical run.
-    current_pages = {
-        s.page_id: s
-        for s in storage.list_page_snapshots_for_run(scope.id or 0, resolved_run_id)
-    }
     current_file_urls = sorted(
         {o.download_url or o.discovered_url for o in file_observations}
         | {item["url"] for item in page_items if item["status"] != "missing"}
@@ -861,6 +1128,9 @@ def build_web_listening_manifest_v1(
     }
     if acquisition_evidence is not None:
         payload["extensions"]["acquisition"] = acquisition_evidence
+    directory_entries = _directory_entry_items(storage, current_pages, prior_snapshots, pages)
+    if directory_entries:
+        payload["extensions"]["directory_entries"] = directory_entries
     return payload
 
 

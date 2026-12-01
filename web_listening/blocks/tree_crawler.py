@@ -22,8 +22,9 @@ from web_listening.blocks.acquisition_gateway import (
     legacy_document_runtime_attempt,
 )
 from web_listening.blocks.diff import (
+    HTML_MEDIA_TYPES,
     compute_hash,
-    extract_links,
+    extract_page_links,
     find_document_links,
     select_compare_artifact,
 )
@@ -52,6 +53,11 @@ _ROLLBACK_REQUIRED_EXECUTION_ERRORS = ROLLBACK_REQUIRED_READ_ERRORS + (
 
 _TRACKING_QUERY_PREFIXES = ("utm_",)
 _TRACKING_QUERY_KEYS = {"fbclid", "gclid", "mc_cid", "mc_eid"}
+
+
+def _directory_source_media_type(outcome: AcquisitionOutcome) -> str:
+    content = getattr(getattr(outcome, "result", None), "content", None)
+    return (getattr(content, "media_type", "") or "").partition(";")[0].strip().lower()
 
 
 def sanitize_request_url(url: str) -> str:
@@ -421,7 +427,13 @@ class TreeCrawler:
                     markdown=page.markdown,
                     content_text=page.content_text,
                 )
-                page_links = extract_links(page.raw_html, page.final_url or request_url)
+                directory_media_type = _directory_source_media_type(outcome)
+                page_links, directory_entries = extract_page_links(
+                    page.raw_html,
+                    page.final_url or request_url,
+                    include_directory_entries=page_in_scope and page.status_code == 200,
+                    content_type=directory_media_type,
+                )
                 tracked_page = None
                 if page_in_scope:
                     tracked_page = self.storage.upsert_tracked_page(
@@ -450,6 +462,10 @@ class TreeCrawler:
                                 "hash_basis": hash_basis,
                                 "hash_normalization": "whitespace-normalized-v1",
                                 "tree_depth": depth,
+                                "directory_entries_unsupported": (
+                                    bool(directory_media_type)
+                                    and directory_media_type not in HTML_MEDIA_TYPES
+                                ),
                             },
                             fetch_mode=self._accepted_fetch_mode(
                                 outcome, stored_scope.fetch_mode
@@ -457,6 +473,7 @@ class TreeCrawler:
                             final_url=page.final_url,
                             status_code=page.status_code,
                             links=page_links,
+                            directory_entries=directory_entries,
                         )
                     )
                     tracked_page = self.storage.upsert_tracked_page(
@@ -741,7 +758,7 @@ class TreeCrawler:
                         outcome.page, "final_url", None
                     )
                     canonical_final = (
-                        canonicalize_tracked_url(final_url) if final_url else None
+                        canonicalize_tracked_url(str(final_url)) if final_url else None
                     )
                     if (
                         outcome.classification == "not_found"
@@ -798,7 +815,13 @@ class TreeCrawler:
                     markdown=page.markdown,
                     content_text=page.content_text,
                 )
-                page_links = extract_links(page.raw_html, page.final_url or request_url)
+                directory_media_type = _directory_source_media_type(outcome)
+                page_links, directory_entries = extract_page_links(
+                    page.raw_html,
+                    page.final_url or request_url,
+                    include_directory_entries=page_in_scope and page.status_code == 200,
+                    content_type=directory_media_type,
+                )
                 tracked_page = None
                 if page_in_scope:
                     tracked_page = self.storage.upsert_tracked_page(
@@ -827,6 +850,10 @@ class TreeCrawler:
                                 "hash_basis": hash_basis,
                                 "hash_normalization": "whitespace-normalized-v1",
                                 "tree_depth": depth,
+                                "directory_entries_unsupported": (
+                                    bool(directory_media_type)
+                                    and directory_media_type not in HTML_MEDIA_TYPES
+                                ),
                             },
                             fetch_mode=self._accepted_fetch_mode(
                                 outcome, stored_scope.fetch_mode
@@ -834,6 +861,7 @@ class TreeCrawler:
                             final_url=page.final_url,
                             status_code=page.status_code,
                             links=page_links,
+                            directory_entries=directory_entries,
                         )
                     )
                     tracked_page = self.storage.upsert_tracked_page(

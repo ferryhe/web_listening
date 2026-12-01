@@ -544,6 +544,10 @@ def list_site_skills_command(
                 str(skill["path"]),
             )
         console.print(table)
+        for skill in skills:
+            for diagnostic in skill["diagnostics"]:
+                if diagnostic["code"] == "registry.unsupported_platform":
+                    console.print(diagnostic["message"])
     if any(
         item["code"].startswith("registry.")
         for skill in skills
@@ -704,9 +708,11 @@ def validate_site_skill_command(
     if json_output:
         _stable_json(payload)
     else:
-        console.print(
-            Panel(("VALID" if skill["valid"] else "INVALID") + f"\n{skill['path']}")
-        )
+        message = ("VALID" if skill["valid"] else "INVALID") + f"\n{skill['path']}"
+        for diagnostic in skill["diagnostics"]:
+            if diagnostic["code"] == "registry.unsupported_platform":
+                message += "\n" + diagnostic["message"]
+        console.print(Panel(message))
     if not skill["valid"]:
         raise typer.Exit(1)
 
@@ -1314,7 +1320,7 @@ def preview_execution_plan_command(
     from web_listening.blocks.acquisition_profile import load_acquisition_profile
     from web_listening.blocks.monitor_scope_planner import load_monitor_scope_plan
     from web_listening.executors.registry import default_preview_registry
-    from web_listening.site_skill_registry import resolve_site_skill_contract
+    from web_listening.site_skill_registry import UnsupportedRegistryPlatform, resolve_site_skill_contract
 
     try:
         scope = load_monitor_scope_plan(scope_path, strict_limits=True)
@@ -1347,6 +1353,13 @@ def preview_execution_plan_command(
                 scope, profile, skill, default_preview_registry()
             )
         )
+    except UnsupportedRegistryPlatform as exc:
+        error = AcquisitionExecutionPlanError("registry.unsupported_platform", str(exc))
+        if json_output:
+            _stable_json(failure_envelope(error))
+        else:
+            raise typer.BadParameter(str(error)) from exc
+        raise typer.Exit(2)
     except AcquisitionExecutionPlanError as exc:
         payload = failure_envelope(exc)
         if json_output:

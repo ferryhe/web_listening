@@ -26,6 +26,20 @@ from pydantic import ValidationError
 
 from web_listening.contracts import SiteSkill
 
+_REGISTRY_SUPPORTED = (
+    hasattr(os, "O_DIRECTORY")
+    and hasattr(os, "O_NOFOLLOW")
+    and os.open in os.supports_dir_fd
+    and os.stat in os.supports_dir_fd
+    and os.listdir in os.supports_fd
+)
+_UNSUPPORTED_MESSAGE = "Site Skill registry requires Linux directory descriptor support; use WSL/Linux as described in README."
+
+
+class UnsupportedRegistryPlatform(LookupError):
+    pass
+
+
 PACKAGE_DIGEST_FRAME = b"web-listening.site-skill-package.v1\0"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
@@ -1487,6 +1501,8 @@ def validate_site_skill_package(
     package_path: str | Path, *, _package_fd: int | None = None
 ) -> dict[str, object]:
     package = Path(package_path)
+    if not _REGISTRY_SUPPORTED:
+        return _registry_failure(package, "registry.unsupported_platform", _UNSUPPORTED_MESSAGE)
     try:
         return _validate_site_skill_package(package, _package_fd=_package_fd)
     except MemoryError:
@@ -1514,6 +1530,8 @@ def _registry_failure(path: Path, code: str, message: str) -> dict[str, object]:
 
 def list_site_skills(root: str | Path | None = None) -> list[dict[str, object]]:
     registry = Path(root) if root is not None else default_registry_root()
+    if not _REGISTRY_SUPPORTED:
+        return [_registry_failure(registry, "registry.unsupported_platform", _UNSUPPORTED_MESSAGE)]
     flags = (
         os.O_RDONLY
         | os.O_DIRECTORY
@@ -1689,6 +1707,8 @@ def resolve_site_skill(
 
 def resolve_site_skill_contract(*, site_key: str, version: str, package_sha256: str, root: str | Path | None = None) -> ResolvedSiteSkill:
     """Resolve one exact contract from a single pinned descriptor snapshot."""
+    if not _REGISTRY_SUPPORTED:
+        raise UnsupportedRegistryPlatform(_UNSUPPORTED_MESSAGE)
     if not _canonical_component(site_key):
         raise ValueError("site_key must be a portable NFC directory component")
     if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):

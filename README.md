@@ -378,6 +378,49 @@ Copy `.env.example` to `.env` (`cp .env.example .env` on POSIX or `Copy-Item .en
 
 Discovery, crawling, downloads, SHA-256 deduplication, reports, and manifests do not require an OpenAI key.
 
+### Windows collection machines: run governed Site Skills in WSL
+
+Site Skill registry inspection and governed scope execution require the Linux directory-descriptor APIs used to enforce package and directory boundaries. Native Windows CPython cannot provide those APIs. On Windows, `list-site-skills`, `inspect-site-skill`, and `validate-site-skill` return `registry.unsupported_platform` and exit 1; a governed `preview-execution-plan` returns the same code and exits 2. The diagnostic is also present in `--json` output. Use WSL 2 with a Linux distribution and Python 3.12 for inspection, preview, bootstrap, and runs. Other platforms have not been qualified for this workflow.
+
+From the Windows machine, open an Ubuntu WSL shell with `wsl -d Ubuntu-24.04`. Install Python 3.12 with venv support in that distribution, then install an approved wheel that includes this Windows diagnostic in an isolated environment. The previously released 3.3.0 wheel does not include this fix. Replace the wheel placeholder with the exact path and filename of the approved fixed build, and replace the reviewed input paths with your actual paths. Windows drive `C:\` is available as `/mnt/c/`; keep the state directory on the WSL Linux filesystem and use the same `WL_DATA_DIR` for every command. Obtain an archive of the already reviewed registry from its authoritative source without text conversion. For example, on the Linux system holding that registry, run `tar -czf approved-sites.tar.gz -C /path/to/reviewed/sites .`, then transfer that archive as a binary file to the Windows machine. The archive root must contain the site-key directories. Do not use a Windows Git checkout with automatic line-ending conversion as the archive source: it can change package digests. The exact inspect command below checks the extracted package against the original reviewed digest; stop on a mismatch rather than replacing that digest.
+
+Save the following as `monitor.sh` with LF line endings and replace the placeholders. If it was saved with Windows CRLF endings, open WSL and run `sed -i 's/\r$//' monitor.sh` first; then run `bash monitor.sh`. The script stops at the first failed prerequisite.
+
+```bash
+set -euo pipefail
+python3.12 -m venv "$HOME/web-listening-venv"
+. "$HOME/web-listening-venv/bin/activate"
+WHEEL_PATH="/mnt/c/path/to/<approved-fixed-wheel-filename>.whl"
+python -m pip install --force-reinstall "$WHEEL_PATH"
+export WL_DATA_DIR="$HOME/web-listening-state"
+export WL_DB_PATH="$WL_DATA_DIR/web_listening.db"
+export WL_DOWNLOADS_DIR="$WL_DATA_DIR/downloads"
+SCOPE_PATH="/mnt/c/path/to/monitor_scope.yaml"
+PROFILE_PATH="/mnt/c/path/to/acquisition_profile.yaml"
+REGISTRY_ARCHIVE="/mnt/c/path/to/approved-sites.tar.gz"
+REGISTRY_ROOT=$(mktemp -d "$HOME/site-registry.XXXXXXXX")
+tar -xzf "$REGISTRY_ARCHIVE" -C "$REGISTRY_ROOT"
+SITE_KEY=example-news
+VERSION=1.0.0
+PACKAGE_DIGEST=replace_with_reviewed_lowercase_sha256
+
+web-listening list-site-skills --root "$REGISTRY_ROOT" --json
+web-listening inspect-site-skill --root "$REGISTRY_ROOT" --site-key "$SITE_KEY" --version "$VERSION" --package-digest "$PACKAGE_DIGEST" --json
+web-listening preview-execution-plan --scope-path "$SCOPE_PATH" --profile-path "$PROFILE_PATH" --site-skill-root "$REGISTRY_ROOT" --json
+web-listening bootstrap-scope --scope-path "$SCOPE_PATH" --acquisition-profile-path "$PROFILE_PATH" --site-skill-root "$REGISTRY_ROOT" --json
+if web-listening run-scope --scope-path "$SCOPE_PATH" --acquisition-profile-path "$PROFILE_PATH" --site-skill-root "$REGISTRY_ROOT" --json > run.json; then
+  cat run.json
+  RUN_ID=$(python -c 'import json; print(json.load(open("run.json"))["job"]["run_id"])') &&
+    web-listening export-manifest --scope-path "$SCOPE_PATH" --run-id "$RUN_ID" --acquisition-profile-path "$PROFILE_PATH" --json
+else
+  cat run.json
+  echo "Run failed; manifest was not exported." >&2
+  false
+fi
+```
+
+The preview is static and makes no target request. Bootstrap and run contact the approved target and must use the reviewed scope, profile, and exact Site Skill binding. Verify each command succeeds before proceeding; `run.json` supplies the run ID for that run, rather than relying on the export default. Preserve `WL_DATA_DIR`, `WL_DB_PATH`, and `WL_DOWNLOADS_DIR` between bootstrap, run, and export so the same database and downloaded artifacts are reused. The explicit database and download paths also override values from a local `.env` file.
+
 ## Quick start
 
 A new catalog must be initialized through review rather than sent directly to production acquisition:

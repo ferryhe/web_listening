@@ -230,9 +230,11 @@ class FakeReadGateway:
     def __new__(cls, responses: dict[str, tuple[bytes, str]]):
         calls: list[tuple[str, None]] = []
         failures: dict[str, list[Exception]] = {}
+        transport_calls: list[str] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
             url = str(request.url)
+            transport_calls.append(url)
             if request.url.path == "/robots.txt":
                 return httpx.Response(404, request=request)
             calls.append((url, None))
@@ -261,6 +263,7 @@ class FakeReadGateway:
         )
         gateway.calls = calls
         gateway.failures = failures
+        gateway.transport_calls = transport_calls
         gateway._test_client = client
         return gateway
 
@@ -1119,3 +1122,279 @@ def test_candidate_iteration_is_bounded_by_remaining_request_budget(
     assert "budget.candidates_exhausted" in result.parent.warnings
     assert len(result.tasks) == 1
     assert crawler.yielded == 1
+
+@pytest.mark.parametrize("limit", [2, 3])
+def test_shared_http_budget_counts_transport_retry_and_resumable_stop(
+    stores, tmp_path: Path, authority: AgenticAuthority, limit: int,
+) -> None:
+    from web_listening.blocks.http_budget import HttpBudget, HttpBudgetExhausted
+    from web_listening.blocks.monitor_scope_planner import compute_scope_fingerprint
+
+    rules_path = tmp_path / "retry.yaml"
+    rules_path.write_text(_rules_text(max_depth=0), encoding="utf-8")
+    rules = load_agentic_site_rules(rules_path)
+    root = "https://example.invalid/root.html"
+    gateway = FakeReadGateway({root: (HTML, "text/html")})
+    gateway.failures[root] = [AccessGatewayTransportError("timeout", "fixed transient failure")]
+    orchestrator = _orchestrator(stores=stores, gateway=gateway, authority=authority)
+    budget = HttpBudget(tmp_path / "allowance.db", "shared", limit)
+    run_id = "source-run-shared"
+    if limit == 2:
+        with pytest.raises(HttpBudgetExhausted):
+            with budget.operation("agentic") as usage:
+                orchestrator.run(rules=rules, run_id=run_id)
+        assert gateway.transport_calls == ["https://example.invalid/robots.txt", root]
+        assert usage.receipt()["events"][-1]["status"] == "blocked"
+        paused = orchestrator.repository.get_run(run_id)
+        assert paused.status == "running" and paused.requests_used == 1
+        saved, = orchestrator.repository.list_observations(run_id)
+        assert (saved.attempt, saved.reason_code) == (1, "gateway.transport.timeout")
+        gateway.failures[root] = [AccessGatewayTransportError("timeout", "fixed second failure")]
+        with HttpBudget(tmp_path / "allowance.db", "next", 30).operation("agentic") as resumed:
+            result = orchestrator.run(rules=rules, run_id=run_id)
+        assert result.parent.status == "failed" and result.parent.requests_used == 2
+        assert result.tasks[0].attempt_count == 2
+        assert [(row.attempt, row.reason_code) for row in result.observations] == [
+            (1, "gateway.transport.timeout"), (2, "gateway.transport.timeout"),
+        ]
+        assert gateway.transport_calls == ["https://example.invalid/robots.txt", root, root]
+        assert resumed.receipt()["events"][-1]["attempt"] == 2
+    else:
+        with budget.operation("agentic") as usage:
+            result = orchestrator.run(rules=rules, run_id=run_id)
+        assert result.parent.status == "completed" and result.parent.requests_used == 2
+        assert gateway.transport_calls == ["https://example.invalid/robots.txt", root, root]
+        with budget.operation("agentic") as replay:
+            assert orchestrator.run(rules=rules, run_id=run_id).parent == result.parent
+        assert replay.receipt()["used_this_operation"] == 0
+
+    receipt = usage.receipt()
+    assert receipt["run_id"] == run_id and receipt["remaining"] == 0
+    assert receipt["scope_id"] is None
+    assert receipt["scope_key"] == compute_scope_fingerprint(
+        seed_url=root, allowed_page_prefixes=["/"], allowed_file_prefixes=["/"], fetch_mode="http",
+    )
+    assert receipt["attempted_this_operation"] == limit
+    assert [event["attempt"] for event in receipt["events"]] == [1, 1, 2, 2]
+
+
+@pytest.mark.parametrize("matching", [False, True])
+def test_agentic_budget_scope_id_matches_the_effective_scope(stores, tmp_path, authority, rules_path, matching):
+    from dataclasses import replace
+
+    from web_listening.blocks.http_budget import HttpBudget
+    from web_listening.blocks.monitor_scope_planner import compute_scope_fingerprint
+    from web_listening.models import CrawlScope, Site
+
+    scope = authority.scope
+    storage, _ = stores
+    site = storage.add_site(Site(name="Example", url=scope.seed_url))
+    registered = storage.add_crawl_scope(CrawlScope(
+        site_id=site.id, seed_url=scope.seed_url,
+        allowed_page_prefixes=scope.allowed_page_prefixes,
+        allowed_file_prefixes=scope.allowed_file_prefixes,
+        fetch_mode=scope.fetch_mode if matching else "browser",
+    ))
+    authority.scope = replace(scope, scope_id=registered.id)
+    gateway = FakeReadGateway({scope.seed_url: (HTML, "text/html")})
+    orchestrator = _orchestrator(stores=stores, gateway=gateway, authority=authority)
+    budget = HttpBudget(tmp_path / "allowance.db", "daily", 30)
+    rules = load_agentic_site_rules(rules_path)
+    with pytest.raises(AgenticOrchestrationError, match="run.identity_invalid"):
+        with budget.operation("agentic") as failed:
+            orchestrator.run(rules=rules, run_id="bad id")
+    with budget.operation("agentic") as captured:
+        orchestrator.run(rules=rules, run_id="source-run-verified")
+    key = compute_scope_fingerprint(
+        seed_url=scope.seed_url, allowed_page_prefixes=scope.allowed_page_prefixes,
+        allowed_file_prefixes=scope.allowed_file_prefixes, fetch_mode=scope.fetch_mode,
+    )
+    for operation, run_id in ((failed, None), (captured, "source-run-verified")):
+        receipt = operation.receipt()
+        assert (receipt["scope_key"], receipt["scope_id"], receipt["run_id"]) == (
+            key, registered.id if matching else None, run_id,
+        )
+    assert failed.receipt()["events"] == []
+    assert gateway.transport_calls[:2] == ["https://example.invalid/robots.txt", scope.seed_url]
+
+
+@pytest.mark.parametrize("fresh_gateway", [False, True])
+def test_agentic_resumes_same_run_after_cold_robots_allowance_stop(
+    stores, tmp_path: Path, authority, fresh_gateway: bool,
+):
+    from web_listening.blocks.http_budget import HttpBudget, HttpBudgetExhausted
+
+    path = tmp_path / "rules.yaml"
+    path.write_text(_rules_text(max_depth=0), encoding="utf-8")
+    rules = load_agentic_site_rules(path)
+    root = "https://example.invalid/root.html"
+    gateway = FakeReadGateway({root: (HTML, "text/html")})
+    orchestrator = _orchestrator(stores=stores, gateway=gateway, authority=authority)
+    ledger = tmp_path / "allowances.db"
+    run_id = "source-run-later"
+    with pytest.raises(HttpBudgetExhausted):
+        with HttpBudget(ledger, "first", 1).operation("agentic"):
+            orchestrator.run(rules=rules, run_id=run_id)
+    paused = orchestrator.repository.get_run(run_id)
+    assert paused.status == "running" and paused.requests_used == 0
+    task, = orchestrator.repository.list_tasks(run_id)
+    assert task.attempt_count == 0
+    assert not orchestrator.repository.list_observations(run_id)
+    lease = stores[0].conn.execute(
+        "SELECT active_reads, lease_owner FROM agentic_runs WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    assert (lease["active_reads"], lease["lease_owner"]) == (0, None)
+    assert gateway.transport_calls == ["https://example.invalid/robots.txt"]
+    with pytest.raises(HttpBudgetExhausted):
+        with HttpBudget(ledger, "first", 1).operation("agentic") as blocked_again:
+            orchestrator.run(rules=rules, run_id=run_id)
+    assert gateway.transport_calls == ["https://example.invalid/robots.txt"]
+    assert blocked_again.receipt()["used_this_operation"] == 0
+
+    if fresh_gateway:
+        gateway = FakeReadGateway({root: (HTML, "text/html")})
+        orchestrator = _orchestrator(stores=stores, gateway=gateway, authority=authority)
+    limit = 2 if fresh_gateway else 1
+    with HttpBudget(ledger, "next", limit).operation("agentic") as resumed:
+        result = orchestrator.run(rules=rules, run_id=run_id)
+    assert result.parent.status == "completed" and result.parent.requests_used == 1
+    assert result.tasks[0].task_id == task.task_id
+    assert gateway.transport_calls == ["https://example.invalid/robots.txt", root]
+    assert resumed.receipt()["used_this_operation"] == limit
+    with HttpBudget(ledger, "next", limit).operation("agentic") as replay:
+        assert orchestrator.run(rules=rules, run_id=run_id).parent == result.parent
+    assert replay.receipt()["used_this_operation"] == 0
+    assert replay.receipt()["stop_reason"] == "replayed"
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_agentic_resumes_saved_redirect_under_original_content_limit(stores, tmp_path: Path, authority, restart):
+    from contextlib import ExitStack
+
+    from web_listening.blocks.http_budget import HttpBudget, HttpBudgetExhausted
+
+    rule_path = tmp_path / "rules.yaml"
+    rule_path.write_text(_rules_text(max_depth=0, max_requests=3, max_retries=0), encoding="utf-8")
+    rules = load_agentic_site_rules(rule_path)
+    base = "https://example.invalid"
+    seed, middle, final = [base + suffix for suffix in ("/root.html", "/middle.html", "/final.html")]
+    calls = []
+
+    def respond(request):
+        url = str(request.url)
+        calls.append(url)
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404, request=request)
+        if url in {seed, middle}:
+            return httpx.Response(302, headers={"Location": middle if url == seed else final}, request=request)
+        assert url == final
+        return httpx.Response(200, headers={"content-type": "text/html"}, stream=httpx.ByteStream(HTML), request=request)
+
+    def orchestrator(resources, stack):
+        client = stack.enter_context(httpx.Client(transport=httpx.MockTransport(respond)))
+        gateway = MockClientReadGateway(client, user_agent="web-listening-bot/2.0", max_body_bytes=64 * 1024 * 1024)
+        return _orchestrator(stores=resources, gateway=gateway, authority=authority)
+
+    run_id = "source-run-redirect"
+    ledger = tmp_path / "allowance.db"
+    with ExitStack() as stack:
+        current = orchestrator(stores, stack)
+        with pytest.raises(HttpBudgetExhausted):
+            with HttpBudget(ledger, "today", 3).operation("agentic") as first:
+                current.run(rules=rules, run_id=run_id)
+        assert current.repository.get_run(run_id).requests_used == 2
+        assert first.receipt()["events"][-1]["url"] == final
+        assert calls == [base + "/robots.txt", seed, middle]
+        if restart:
+            reopened = Storage(stores[0].db_path)
+            stack.callback(reopened.close)
+            current = orchestrator((reopened, ArtifactStore(reopened, root=tmp_path / "downloads")), stack)
+
+        with HttpBudget(ledger, "later", 10).operation("agentic") as resumed:
+            result = current.run(rules=rules, run_id=run_id)
+        assert result.parent.status == "completed" and result.parent.requests_used == 3
+        observation, = result.observations
+        assert observation.attempt == 1 and observation.final_url == final
+        assert len(observation.redirect_chain) == 2
+        assert calls == [base + "/robots.txt", seed, middle, *([base + "/robots.txt"] if restart else []), final]
+        assert resumed.receipt()["events"][-1]["redirect_hop"] == 2
+
+
+@pytest.mark.parametrize("mode", [
+    "pdf", "extensionless_pdf", "redirect_pdf", "known_timeout",
+    "ambiguous_timeout", "redirect_stop", "html_named_pdf", "body_timeout", "extensionless_retry",
+])
+def test_agentic_allowance_classifies_overlapping_page_and_file_ranges(stores, tmp_path, authority, mode):
+    from jsonschema import Draft202012Validator
+
+    from web_listening.blocks.http_budget import HttpBudget, HttpBudgetExhausted, HttpBudgetReceipt
+
+    base = "https://example.invalid"
+    seed = base + "/root.html"
+    item = base + ("/files/report.pdf" if mode in {"pdf", "known_timeout", "html_named_pdf"} else "/files/report")
+    final = base + "/files/report-final.pdf"
+    pdf = b"%PDF-1.7\nfixed PDF"
+    rules_path = tmp_path / "rules.yaml"
+    rules_path.write_text(
+        _rules_text(
+            seeds=(seed, item), max_depth=0, max_retries=int(mode == "extensionless_retry"),
+            content_types=("text/html", "application/pdf"),
+        ),
+        encoding="utf-8",
+    )
+    rules = load_agentic_site_rules(rules_path)
+    assert authority.scope.allowed_page_prefixes == authority.scope.allowed_file_prefixes == ["/"]
+    seen = []
+
+    class InterruptedPdf(httpx.SyncByteStream):
+        def __iter__(self):
+            yield pdf
+            raise TimeoutError("fixed timeout after PDF headers")
+
+    def respond(request):
+        url = str(request.url)
+        seen.append(url)
+        if url == base + "/robots.txt":
+            return httpx.Response(404, request=request)
+        if url == seed or mode == "html_named_pdf":
+            return httpx.Response(200, headers={"content-type": "text/html"}, stream=httpx.ByteStream(HTML), request=request)
+        if url == item and mode in {"redirect_pdf", "redirect_stop"}:
+            return httpx.Response(302, headers={"Location": final}, request=request)
+        if mode in {"known_timeout", "ambiguous_timeout"} or (mode == "extensionless_retry" and seen.count(item) == 1):
+            raise TimeoutError("fixed pre-response timeout")
+        assert url in {item, final}
+        stream = InterruptedPdf() if mode == "body_timeout" else httpx.ByteStream(pdf)
+        return httpx.Response(200, headers={"content-type": "application/pdf"}, stream=stream, request=request)
+
+    budget = HttpBudget(tmp_path / "budget.db", "daily", 3 if mode == "redirect_stop" else 30)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        reader = MockClientReadGateway(client, user_agent="web-listening-bot/2.0", max_body_bytes=64 * 1024 * 1024)
+        orchestrator = _orchestrator(stores=stores, gateway=reader, authority=authority)
+        if mode == "redirect_stop":
+            with pytest.raises(HttpBudgetExhausted):
+                with budget.operation("agentic") as usage:
+                    orchestrator.run(rules=rules, run_id="source-run-asset")
+        else:
+            with budget.operation("agentic") as usage:
+                result = orchestrator.run(rules=rules, run_id="source-run-asset")
+            expected_files = int(mode in {"pdf", "extensionless_pdf", "redirect_pdf", "extensionless_retry"})
+            assert result.parent.files_used == expected_files
+            failed = "timeout" in mode or mode == "html_named_pdf"
+            assert result.parent.status == ("failed" if failed else "completed")
+    receipt = usage.receipt()
+    Draft202012Validator(HttpBudgetReceipt.model_json_schema()).validate(receipt)
+    events = receipt["events"]
+    attempted = [(event["url"], event["kind"]) for event in events if event["status"] == "attempted"]
+    assert [url for url, _ in attempted] == seen
+    assert attempted[:2] == [(base + "/robots.txt", "robots"), (seed, "page")]
+    if mode == "redirect_stop":
+        assert attempted[-1] == (item, "content")
+        assert (events[-1]["url"], events[-1]["kind"], events[-1]["status"]) == (final, "download", "blocked")
+    elif mode == "redirect_pdf":
+        assert attempted[2:] == [(item, "download"), (final, "download")]
+    elif mode == "extensionless_retry":
+        assert attempted[2:] == [(item, "content"), (item, "download")]
+        assert [event["attempt"] for event in events if event["url"] == item] == [1, 2]
+    else:
+        expected_kind = {"ambiguous_timeout": "content", "html_named_pdf": "page"}.get(mode, "download")
+        assert attempted[2:] == [(item, expected_kind)]

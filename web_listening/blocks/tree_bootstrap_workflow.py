@@ -11,13 +11,15 @@ from web_listening.blocks.monitor_scope_planner import (
     load_monitor_scope_plan,
     monitor_scope_to_tree_target,
 )
+from web_listening.blocks.scope_lookup import scope_identity_fingerprint
 from web_listening.blocks.storage import Storage
-from web_listening.blocks.tree_crawler import TreeCrawler, build_scope_from_site
+from web_listening.blocks.tree_crawler import TreeCrawler, build_scope_from_site, tree_run_was_committed
 from web_listening.blocks.acquisition_gateway import (
     AcquisitionGateway,
     AcquisitionOutcome,
 )
 from web_listening.blocks.governed_read import ROLLBACK_REQUIRED_READ_ERRORS
+from web_listening.blocks.http_budget import current_http_budget
 from web_listening.config import settings
 from web_listening.models import CrawlScope, Site
 from web_listening.tree_defaults import PRODUCTION_TREE_LIMITS
@@ -70,21 +72,40 @@ class BootstrapResult:
     notes: str
 
 
-def ensure_tree_site(storage: Storage, target: TreeTarget) -> Site:
+def find_tree_site(storage: Storage, target: TreeTarget) -> Site | None:
     expected_name = f"{target.display_name} Tree"
-    expected_tags = ["tree-target", target.catalog, target.site_key]
     for site in storage.list_sites(active_only=False):
         if site.name == expected_name and site.url == target.seed_url:
             return site
+    return None
+
+
+def ensure_tree_site(storage: Storage, target: TreeTarget) -> Site:
+    if site := find_tree_site(storage, target):
+        return site
     return storage.add_site(
         Site(
             url=target.seed_url,
-            name=expected_name,
-            tags=expected_tags,
+            name=f"{target.display_name} Tree",
+            tags=["tree-target", target.catalog, target.site_key],
             fetch_mode=target.fetch_mode,
             fetch_config_json=target.fetch_config_json,
         )
     )
+
+
+def find_tree_scope(storage: Storage, site: Site, target: TreeTarget) -> CrawlScope | None:
+    seed_url = (site.url or "").strip()
+    page_prefixes = target.allowed_page_prefixes or ["/"]
+    file_prefixes = target.allowed_file_prefixes or ["/"]
+    for scope in storage.list_crawl_scopes(site_id=site.id):
+        if (
+            scope.seed_url == seed_url
+            and scope.allowed_page_prefixes == page_prefixes
+            and scope.allowed_file_prefixes == file_prefixes
+        ):
+            return scope
+    return None
 
 
 def ensure_tree_scope(
@@ -95,6 +116,7 @@ def ensure_tree_scope(
     max_depth: int,
     max_pages: int,
     max_files: int,
+    use_target_fetch_for_new_scope: bool = False,
 ) -> CrawlScope:
     desired = build_scope_from_site(
         site,
@@ -104,22 +126,22 @@ def ensure_tree_scope(
         allowed_page_prefixes=target.allowed_page_prefixes,
         allowed_file_prefixes=target.allowed_file_prefixes,
     )
-    for scope in storage.list_crawl_scopes(site_id=site.id):
-        if (
-            scope.seed_url == desired.seed_url
-            and scope.allowed_page_prefixes == desired.allowed_page_prefixes
-            and scope.allowed_file_prefixes == desired.allowed_file_prefixes
-        ):
-            return CrawlScope(
-                **{
-                    **scope.model_dump(),
-                    "max_depth": max_depth,
-                    "max_pages": max_pages,
-                    "max_files": max_files,
-                    "fetch_mode": target.fetch_mode,
-                    "fetch_config_json": target.fetch_config_json,
-                }
-            )
+    if scope := find_tree_scope(storage, site, target):
+        return CrawlScope(
+            **{
+                **scope.model_dump(),
+                "max_depth": max_depth,
+                "max_pages": max_pages,
+                "max_files": max_files,
+                "fetch_mode": target.fetch_mode,
+                "fetch_config_json": target.fetch_config_json,
+            }
+        )
+    if use_target_fetch_for_new_scope:
+        return desired.model_copy(update={
+            "fetch_mode": target.fetch_mode,
+            "fetch_config_json": target.fetch_config_json,
+        })
     return desired
 
 
@@ -144,6 +166,8 @@ def run_bootstrap(
     storage = None
     processor = None
     tree = None
+    crawl = None
+    usage = current_http_budget()
     results: list[BootstrapResult] = []
     target_failure_recorded = False
 
@@ -191,6 +215,7 @@ def run_bootstrap(
                     max_depth=effective_max_depth,
                     max_pages=effective_max_pages,
                     max_files=effective_max_files,
+                    use_target_fetch_for_new_scope=usage is not None,
                 )
                 if (
                     scope.id is not None
@@ -279,7 +304,19 @@ def run_bootstrap(
                 tree.acquisition_gateway = None
             if hasattr(tree, "document_processor"):
                 tree.document_processor = None
-        storage.commit_execution_transaction()
+        try:
+            storage.commit_execution_transaction()
+        except BaseException as exc:
+            if usage is not None and crawl is not None and tree_run_was_committed(storage, crawl):
+                usage.record_delivery_failure(
+                    exc, "closing_transaction", scope_key=scope_identity_fingerprint(crawl.scope),
+                    scope_id=crawl.scope.id, run_id=crawl.run.id,
+                )
+            raise
+        if usage is not None and crawl is not None:
+            usage.bind(
+                scope_key=scope_identity_fingerprint(crawl.scope), scope_id=crawl.scope.id, run_id=crawl.run.id,
+            )
     finally:
         cleanup_failures: list[BaseException] = []
         active_failure = sys.exc_info()[0] is not None
@@ -296,7 +333,12 @@ def run_bootstrap(
                 except BaseException as exc:
                     cleanup_failures.append(exc)
         if cleanup_failures and not active_failure and not target_failure_recorded:
-            raise cleanup_failures[0]
+            failure = cleanup_failures[0]
+            if usage is not None and crawl is not None:
+                usage.record_delivery_failure(
+                    failure, "closing_resources", scope_id=crawl.scope.id, run_id=crawl.run.id,
+                )
+            raise failure
 
     return results
 

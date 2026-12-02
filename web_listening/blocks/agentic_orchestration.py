@@ -63,10 +63,20 @@ from web_listening.blocks.immutable_artifacts import (
     ArtifactStoreError,
     StoredArtifact,
 )
+from web_listening.blocks.diff import find_document_links
+from web_listening.blocks.http_budget import (
+    EXHAUSTED,
+    HttpBudgetError,
+    HttpBudgetExhausted,
+    RequestKind,
+    current_http_budget,
+    http_request_context,
+)
 from web_listening.blocks.monitor_scope_planner import (
     MonitorScopePlan,
     compute_semantic_scope_fingerprint,
 )
+from web_listening.blocks.scope_lookup import find_exact_scope_for_plan, scope_identity_fingerprint
 from web_listening.blocks.site_diagnostic import (
     BodyFailure,
     SafePinnedTransport,
@@ -81,6 +91,7 @@ from web_listening.contracts.acquisition_batch import (
     AcquisitionDisposition,
 )
 from web_listening.contracts.access_decision import (
+    RedirectHop,
     _validate_non_sensitive_text,
     canonicalize_access_url,
 )
@@ -91,6 +102,7 @@ from web_listening.site_skill_registry import ResolvedSiteSkill
 AGENTIC_SITE_RULES_VERSION = "agentic-site-rules.v1"
 AGENTIC_ORCHESTRATION_VERSION = "agentic-orchestration.v1"
 AGENTIC_LEDGER_VERSION = "agentic-ledger.v2"
+_PAGE_MEDIA_TYPES = frozenset({"text/html", "application/xhtml+xml"})
 _SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 _IDENTITY_RE = re.compile(r"^[a-z][a-z0-9._-]{0,127}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -5216,6 +5228,17 @@ class AgenticOrchestrator:
         self._validate_bound_rules(rules_snapshot)
         rules = rules_snapshot.rules
         execution.validate()
+        usage = current_http_budget()
+        if usage is not None:
+            scope = execution.prepared.scope
+            scope_id = None
+            try:
+                with repository._turn():
+                    _, stored_scope = find_exact_scope_for_plan(repository.storage, scope)
+                scope_id = stored_scope.id
+            except (ValueError, OSError, sqlite3.Error):
+                pass  # The sealed plan authorizes the run independently of receipt metadata.
+            usage.bind(scope_key=scope_identity_fingerprint(scope), scope_id=scope_id)
         existing = repository.get_run(run_id)
         if existing is not None:
             repository.create_run(
@@ -5224,8 +5247,6 @@ class AgenticOrchestrator:
                 authority=authority,
                 replay_of_run_id=replay_of_run_id,
             )
-            if existing.status in _TERMINAL_TASK_STATUSES:
-                return self._result(run_id, execution=execution)
         else:
             with repository.transaction():
                 execution.validate()
@@ -5272,6 +5293,13 @@ class AgenticOrchestrator:
                     )
                 repository.seal_required_tasks(run_id)
 
+        if usage is not None:
+            usage.bind(run_id=run_id)
+        if existing is not None and existing.status in _TERMINAL_TASK_STATUSES:
+            if usage is not None:
+                usage.finish("replayed")
+            return self._result(run_id, execution=execution)
+
         lease_owner = f"run-lease-{secrets.token_hex(16)}"
         execution.validate()
         if not repository.acquire_run_lease(
@@ -5294,15 +5322,16 @@ class AgenticOrchestrator:
                     execution.storage.rollback_execution_transaction()
                 except sqlite3.Error:
                     exc.add_note("agentic transaction rollback hit a SQLite error")
-            try:
-                repository.interrupt_run(
-                    run_id,
-                    cancelled=isinstance(
-                        exc, (KeyboardInterrupt, asyncio.CancelledError)
-                    ),
-                )
-            except (AgenticOrchestrationError, sqlite3.Error):
-                exc.add_note("agentic interruption persistence hit a SQLite error")
+            if not isinstance(exc, HttpBudgetExhausted):
+                try:
+                    repository.interrupt_run(
+                        run_id,
+                        cancelled=isinstance(
+                            exc, (KeyboardInterrupt, asyncio.CancelledError)
+                        ),
+                    )
+                except (AgenticOrchestrationError, sqlite3.Error):
+                    exc.add_note("agentic interruption persistence hit a SQLite error")
             try:
                 repository.release_run_lease(run_id, owner=lease_owner)
             except (AgenticOrchestrationError, sqlite3.Error):
@@ -5311,6 +5340,8 @@ class AgenticOrchestrator:
         else:
             execution.validate()
             repository.release_run_lease(run_id, owner=lease_owner)
+            if usage is not None:
+                usage.finish(result.parent.status)
             return result
 
     def _execute_run(
@@ -5411,7 +5442,7 @@ class AgenticOrchestrator:
                            SELECT COUNT(*) FROM agentic_observations AS observations
                            WHERE observations.task_id = agentic_tasks.task_id
                        )
-                   WHERE run_id = ? AND status = 'running'
+                   WHERE run_id = ? AND status = 'running' AND failure_code IS NOT ?
                      AND EXISTS (
                          SELECT 1 FROM agentic_runs AS runs
                          WHERE runs.run_id = agentic_tasks.run_id
@@ -5421,6 +5452,7 @@ class AgenticOrchestrator:
                 (
                     finished_at,
                     run_id,
+                    EXHAUSTED,
                     fence[0] if fence is not None else None,
                     fence[1] if fence is not None else 0,
                 ),
@@ -5580,6 +5612,36 @@ class AgenticOrchestrator:
         )
         return tuple(created)
 
+    def _take_redirect_resume(
+        self, task: AgenticChildTask, *, execution: _AgenticExecutionSnapshot,
+    ) -> tuple[RedirectHop, ...]:
+        if task.failure_code != EXHAUSTED:
+            return ()
+        repository = execution.repository
+        repository._assert_run_fence(task.run_id)
+        connection = execution.storage.conn
+        if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'http_redirect_resumes'"
+        ).fetchone() is None:
+            return ()
+        row = connection.execute(
+            "SELECT attempt, hops_json FROM http_redirect_resumes WHERE task_id = ?",
+            (task.task_id,),
+        ).fetchone()
+        if row is None:
+            return ()
+        if row["attempt"] != task.attempt_count + 1:
+            raise AgenticOrchestrationError("run.redirect_resume_invalid")
+        try:
+            hops = tuple(
+                RedirectHop.model_validate_json(canonical_json(hop))
+                for hop in json.loads(row["hops_json"])
+            )
+        except (TypeError, ValueError) as exc:
+            raise AgenticOrchestrationError("run.redirect_resume_invalid") from exc
+        connection.execute("DELETE FROM http_redirect_resumes WHERE task_id = ?", (task.task_id,))
+        return hops
+
     def _run_read_task(
         self,
         task: AgenticChildTask,
@@ -5597,8 +5659,14 @@ class AgenticOrchestrator:
                 task, "budget.depth_exhausted", execution=execution
             )
             return (), ("budget.depth_exhausted",), False
-        task = repository.transition_task(task.task_id, status="running")
-        for attempt in range(1, rules.budgets.max_retries + 2):
+        redirect_resume = ()
+        if task.failure_code == EXHAUSTED:
+            with repository.transaction():
+                redirect_resume = self._take_redirect_resume(task, execution=execution)
+                task = repository.transition_task(task.task_id, status="running")
+        else:
+            task = repository.transition_task(task.task_id, status="running")
+        for attempt in range(task.attempt_count + 1, rules.budgets.max_retries + 2):
             _FROZEN_RUN_VALIDATE(rules_snapshot)
             prepared = rules_snapshot.prepared
             if self.cancel_requested():
@@ -5691,12 +5759,32 @@ class AgenticOrchestrator:
                     if type(prepared.read_gateway) is GovernedReadGateway
                     else _FROZEN_MOCK_READ
                 )
-                result = read(
-                    prepared.read_gateway,
-                    task.requested_url or "",
-                    max_body_bytes=remaining_bytes,
-                    before_target_request=consume_target_request,
-                )
+                requested_url = task.requested_url or ""
+                def http_url_kind(url: str) -> RequestKind:
+                    page_allowed = _FROZEN_RUN_CONTAINS_PAGE_URL(rules_snapshot, url)
+                    file_allowed = _FROZEN_RUN_CONTAINS_FILE_URL(rules_snapshot, url)
+                    if file_allowed and (not page_allowed or find_document_links([url])):
+                        return "download"
+                    if page_allowed and not file_allowed:
+                        return "page"
+                    return "content"
+
+                def http_response_kind(status: int, media_type: str) -> RequestKind | None:
+                    if not 200 <= status < 300 or media_type not in rules.content_types:
+                        return None
+                    return "page" if media_type in _PAGE_MEDIA_TYPES else "download"
+
+                resume_hops, redirect_resume = redirect_resume, ()
+                with http_request_context(
+                    "content", attempt=attempt, kind_for_url=http_url_kind, kind_for_response=http_response_kind,
+                ):
+                    result = read(
+                        prepared.read_gateway,
+                        requested_url,
+                        max_body_bytes=remaining_bytes,
+                        before_target_request=consume_target_request,
+                        **({"_redirect_hops": resume_hops} if resume_hops else {}),
+                    )
                 execution.validate()
             except AccessRejectedError as exc:
                 decision = exc.decision
@@ -5776,6 +5864,42 @@ class AgenticOrchestrator:
                 if retry:
                     continue
                 return (), (), False
+            except HttpBudgetExhausted as exc:
+                execution.validate()
+                with repository.transaction():
+                    repository.finish_read_budget(
+                        task.run_id,
+                        bytes_read=0,
+                        files=0,
+                        max_bytes=rules.budgets.max_bytes,
+                        max_files=rules.budgets.max_files,
+                    )
+                    # A confirmed allowance refusal can resume; a crashed read cannot.
+                    repository.transition_task(
+                        task.task_id,
+                        status="running",
+                        attempt_count=attempt - 1,
+                        failure_code=EXHAUSTED,
+                    )
+                    if exc.redirect_hops:
+                        execution.storage.conn.execute(
+                            """CREATE TABLE IF NOT EXISTS http_redirect_resumes (
+                                task_id TEXT PRIMARY KEY REFERENCES agentic_tasks(task_id),
+                                attempt INTEGER NOT NULL,
+                                hops_json TEXT NOT NULL
+                            )"""
+                        )
+                        execution.storage.conn.execute(
+                            "INSERT INTO http_redirect_resumes(task_id, attempt, hops_json) VALUES (?, ?, ?)",
+                            (
+                                task.task_id,
+                                attempt,
+                                canonical_json([hop.model_dump(mode="json") for hop in exc.redirect_hops]),
+                            ),
+                        )
+                raise
+            except HttpBudgetError:
+                raise
             except (OSError, RuntimeError, TypeError, ValueError):
                 code = "gateway.unexpected_error"
                 self._record_failed_attempt(

@@ -13,6 +13,7 @@ from web_listening.blocks.governed_read import (
     GovernedReadGateway,
     MockClientReadGateway,
 )
+from web_listening.blocks.http_budget import http_request_context, record_http_cache_hit
 from web_listening.config import settings
 from web_listening.models import Document
 
@@ -280,6 +281,8 @@ class DocumentProcessor:
                 and existing.local_path
                 and Path(existing.local_path).exists()
             ):
+                with http_request_context("download"):
+                    record_http_cache_hit(url)
                 return DownloadResult(
                     local_path=Path(existing.local_path),
                     doc_type=existing.doc_type,
@@ -298,7 +301,8 @@ class DocumentProcessor:
                 "per-request headers cannot replace the gateway's frozen identity"
             )
 
-        governed = self.read_gateway.read(url)
+        with http_request_context("download"):
+            governed = self.read_gateway.read(url)
         if not 200 <= governed.status_code < 300:
             raise RuntimeError(
                 f"governed document request returned HTTP {governed.status_code}"

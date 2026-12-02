@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import base64
@@ -34,6 +34,12 @@ from web_listening.blocks.document_manifest import (
     render_yaml_text as render_manifest_yaml,
 )
 from web_listening.blocks.document import DocumentProcessor
+from web_listening.blocks.http_budget import (
+    HttpBudgetOperation,
+    HttpBudgetSpec,
+    begin_http_budget,
+    http_budget_delivery_stage,
+)
 from web_listening.blocks.monitor_scope_planner import (
     build_monitor_scope,
     load_monitor_scope_plan,
@@ -50,8 +56,11 @@ from web_listening.blocks.monitor_scope_planner import (
 from web_listening.blocks.scope_lookup import (
     HistoricalScopeMismatchError,
     ScopeNotFoundError,
+    find_exact_scope_for_plan,
     find_scope_for_plan,
     historical_baseline_for_plan,
+    scope_identity_fingerprint,
+    scope_matches_plan_identity,
 )
 from web_listening.blocks.section_discovery import (
     CatalogSectionInventory,
@@ -76,6 +85,8 @@ from web_listening.blocks.tracking_report import set_report_output_path
 from web_listening.blocks.tree_bootstrap_workflow import (
     BootstrapResult,
     build_default_report_path as build_bootstrap_report_path,
+    find_tree_scope,
+    find_tree_site,
 )
 from web_listening.blocks.tree_bootstrap_workflow import (
     render_markdown as render_bootstrap_run_markdown,
@@ -688,6 +699,7 @@ class InitialAcquisitionRejected(RuntimeError):
 
     plan: MonitorScopePlan
     outcome: AcquisitionOutcome
+    http_budget: HttpBudgetOperation | None = None
 
     def __post_init__(self) -> None:
         RuntimeError.__init__(self, "initial governed acquisition was rejected")
@@ -707,6 +719,7 @@ class PreparedScopeExecution:
     acquisition_gateway: GovernedAcquisitionGateway
     admitted_seed: AcquisitionOutcome
     expected_scope_id: int | None = None
+    http_budget: HttpBudgetOperation | None = None
 
     def validate_admitted_seed(self) -> None:
         request = getattr(self.admitted_seed, "request", None)
@@ -732,23 +745,26 @@ def _check_resolved_scope_id(expected_scope_id: int | None, resolved_scope_id: i
 
 
 def _validate_run_scope_before_admission(
-    plan: MonitorScopePlan, expected_scope_id: int | None,
-) -> None:
+    plan: MonitorScopePlan, expected_scope_id: int | None, *, exact_identity: bool = False,
+) -> int | None:
     require_resolved_id = expected_scope_id is not None and plan.scope_id is None
     db_path = Path(settings.db_path)
     try:
         if not require_resolved_id and (
             not db_path.is_file() or not probe_historical_baselines(db_path)
         ):
-            return
+            return None
         with closing(Storage(db_path, read_only=True)) as storage:
             archives_present = not require_resolved_id or storage.has_historical_baselines()
             if plan.scope_id is not None:
                 if archives_present and (scope := storage.get_crawl_scope(plan.scope_id)) is not None:
                     historical_baseline_for_plan(storage, plan, scope)
-                return
+                return None
             try:
-                _, scope = find_scope_for_plan(storage, plan)
+                if exact_identity:
+                    _, scope = find_exact_scope_for_plan(storage, plan, expected_scope_id=expected_scope_id)
+                else:
+                    _, scope = find_scope_for_plan(storage, plan)
             except ScopeNotFoundError as exc:
                 if archives_present:
                     raise HistoricalScopeMismatchError(
@@ -760,6 +776,7 @@ def _validate_run_scope_before_admission(
             _check_resolved_scope_id(expected_scope_id, scope.id)
             if archives_present:
                 historical_baseline_for_plan(storage, plan, scope)
+            return scope.id if scope_matches_plan_identity(scope, plan) else None
     except sqlite3.Error as exc:
         raise ValueError("Use a tracking database with the requested initialized scope.") from exc
 
@@ -774,6 +791,7 @@ def prepare_scope_execution(
     max_files: int | None = None,
     site_skill_root: str | Path | None = None,
     expected_scope_id: int | None = None,
+    http_budget: HttpBudgetSpec | None = None,
 ) -> PreparedScopeExecution:
     """Compile once and admit the exact seed before any persistent mutation."""
     if operation not in {"bootstrap", "run"}:
@@ -787,8 +805,11 @@ def prepare_scope_execution(
         raise ValueError(
             f"scope_path authority is for scope_id={plan.scope_id}, not {expected_scope_id}"
         )
+    receipt_scope_id = None
     if operation == "run":
-        _validate_run_scope_before_admission(plan, expected_scope_id)
+        receipt_scope_id = _validate_run_scope_before_admission(
+            plan, expected_scope_id, exact_identity=http_budget is not None,
+        )
     fallback_depth = (
         PRODUCTION_TREE_LIMITS.max_depth if operation == "bootstrap" else None
     )
@@ -811,6 +832,7 @@ def prepare_scope_execution(
         ),
     )
     target = monitor_scope_to_tree_target(effective_plan)
+    budget_scope = target if operation == "bootstrap" else effective_plan
     execution_seed_url = effective_plan.seed_url
     gateway = _compile_acquisition_gateway(
         effective_plan,
@@ -818,15 +840,45 @@ def prepare_scope_execution(
         site_skill_root=site_skill_root,
     )
     try:
-        admitted_seed = gateway.acquire(
-            execution_seed_url,
-            run_id=f"admission-{gateway.plan.acquisition_fingerprint[:16]}",
-            scope_id=f"admission-{effective_plan.scope_fingerprint[:16]}",
+        if http_budget is not None and receipt_scope_id is None:
+            db_path = Path(settings.db_path)
+            try:
+                if db_path.is_file():
+                    with closing(Storage(db_path, read_only=True)) as storage:
+                        if operation == "run":
+                            _, stored_scope = find_exact_scope_for_plan(
+                                storage, plan, expected_scope_id=expected_scope_id,
+                            )
+                        else:
+                            site = find_tree_site(storage, target)
+                            stored_scope = find_tree_scope(storage, site, target) if site else None
+                        if stored_scope is not None and scope_matches_plan_identity(stored_scope, budget_scope):
+                            receipt_scope_id = stored_scope.id
+            except (ValueError, OSError, sqlite3.Error):
+                # This read is for correlation. Execution still resolves authority.
+                pass
+        usage = begin_http_budget(
+            http_budget, operation,
+            scope_key=scope_identity_fingerprint(budget_scope) if http_budget is not None else None,
+            scope_id=receipt_scope_id,
         )
+        with usage.activate() if usage is not None else nullcontext():
+            admitted_seed = gateway.acquire(
+                execution_seed_url,
+                run_id=f"admission-{gateway.plan.acquisition_fingerprint[:16]}",
+                scope_id=f"admission-{effective_plan.scope_fingerprint[:16]}",
+            )
         if not admitted_seed.accepted:
+            if usage is not None:
+                capture = admitted_seed.result
+                status = capture.status_code if capture is not None else None
+                reason = (
+                    f"http.{status}" if status is not None and status >= 400
+                    else f"capture.{admitted_seed.classification}"
+                )
+                usage.finish(reason)
             raise InitialAcquisitionRejected(
-                plan=effective_plan,
-                outcome=admitted_seed,
+                plan=effective_plan, outcome=admitted_seed, http_budget=usage,
             )
         prepared = PreparedScopeExecution(
             operation=operation,
@@ -839,6 +891,7 @@ def prepare_scope_execution(
             acquisition_gateway=gateway,
             admitted_seed=admitted_seed,
             expected_scope_id=expected_scope_id,
+            http_budget=usage,
         )
         prepared.validate_admitted_seed()
         return prepared
@@ -887,6 +940,7 @@ class ScopeBootstrapArtifacts:
     results: list[BootstrapResult]
     report_path: Path
     summary_path: Path | None = None
+    http_budget: dict | None = None
 
 
 class ArchiveRunDeliveryError(RuntimeError):
@@ -894,7 +948,9 @@ class ArchiveRunDeliveryError(RuntimeError):
 
     def __init__(
         self, scope_path: str | Path, scope_id: int, run_id: int, stage: str, cause: BaseException,
+        *, http_budget: HttpBudgetOperation | None = None,
     ):
+        self.http_budget_operation_id: str | None = None
         self.scope_id = scope_id
         self.run_id = run_id
         self.stage = stage
@@ -910,7 +966,13 @@ class ArchiveRunDeliveryError(RuntimeError):
             f'web-listening export-manifest --scope-path "{scope_path}" --run-id {run_id} --json.'
         )
 
+        if http_budget is not None:
+            http_budget.record_delivery_failure(self, stage, scope_id=scope_id, run_id=run_id)
+
     def to_delivery_payload(self) -> dict[str, object]:
+        summary = {}
+        if self.http_budget_operation_id is not None:
+            summary["http_budget_operation_id"] = self.http_budget_operation_id
         payload = Job(
             job_type="scope.run",
             status="failed",
@@ -920,6 +982,7 @@ class ArchiveRunDeliveryError(RuntimeError):
             run_id=self.run_id,
             error=str(self),
             error_code="scope.run_delivery_failed",
+            artifact_summary=summary,
             error_detail={
                 "run_status": "completed",
                 "cause": {"type": self.cause_type, "message": self.reason},
@@ -936,9 +999,14 @@ class ScopeRunArtifacts:
     result: RunResult
     report_path: Path
     archive_backed: bool = False
+    http_budget: dict | None = None
+    _http_budget_operation: HttpBudgetOperation | None = None
 
     def delivery_error(self, scope_path: str | Path, stage: str, cause: BaseException) -> ArchiveRunDeliveryError:
-        return ArchiveRunDeliveryError(scope_path, self.result.scope_id, self.result.run_id, stage, cause)
+        return ArchiveRunDeliveryError(
+            scope_path, self.result.scope_id, self.result.run_id, stage, cause,
+            http_budget=self._http_budget_operation,
+        )
 
 
 @dataclass(slots=True)
@@ -955,6 +1023,8 @@ class ManifestArtifacts:
     report_path: Path
     manifest_json: dict
     manifest_json_path: Path
+    http_budget: dict | None = None
+    _http_budget_operation: HttpBudgetOperation | None = None
 
 
 def discover_sections(
@@ -1124,6 +1194,7 @@ def bootstrap_scope(
     acquisition_profile_path: str | Path | None = None,
     site_skill_root: str | Path | None = None,
     prepared: PreparedScopeExecution | None = None,
+    http_budget: HttpBudgetSpec | None = None,
 ) -> ScopeBootstrapArtifacts:
     if prepared is None:
         if scope_path is None:
@@ -1136,9 +1207,34 @@ def bootstrap_scope(
             max_pages=max_pages,
             max_files=max_files,
             site_skill_root=site_skill_root,
+            **({"http_budget": http_budget} if http_budget is not None else {}),
         )
-    elif prepared.operation != "bootstrap":
-        raise ValueError("prepared authority is not for bootstrap")
+    elif prepared.operation != "bootstrap" or http_budget is not None:
+        raise ValueError("bootstrap requires its own prepared authority and HTTP allowance")
+    usage = getattr(prepared, "http_budget", None)
+    with usage.activate(finish=True) if usage is not None else nullcontext():
+        artifacts = _bootstrap_prepared_scope(
+            prepared, scope_path=scope_path, download_files=download_files,
+            refresh_existing=refresh_existing, report_path=report_path,
+            summary_path=summary_path, include_summary=include_summary,
+        )
+        if usage is not None and artifacts.results:
+            result = artifacts.results[0]
+            if result.status == "failed":
+                usage.finish("operation_failed")
+            elif result.status == "skipped":
+                usage.finish(result.skipped_reason)
+            elif result.page_failures or result.file_failures:
+                usage.finish("partial")
+    if usage is not None:
+        artifacts.http_budget = usage.receipt()
+    return artifacts
+
+
+def _bootstrap_prepared_scope(
+    prepared: PreparedScopeExecution, *, scope_path, download_files, refresh_existing,
+    report_path, summary_path, include_summary,
+) -> ScopeBootstrapArtifacts:
     prepared.validate_admitted_seed()
     plan = prepared.plan
     effective_plan = prepared.effective_plan
@@ -1162,48 +1258,52 @@ def bootstrap_scope(
     except BaseException:
         prepared.close()
         raise
-    markdown = render_bootstrap_run_markdown(
-        results,
-        catalog=report_catalog,
-        max_depth=effective_max_depth,
-        max_pages=effective_max_pages,
-        max_files=effective_max_files,
-        download_files=download_files,
-        refresh_existing=refresh_existing,
-    )
-    resolved_report_path = (
-        Path(report_path)
-        if report_path
-        else build_bootstrap_report_path(report_catalog)
-    )
-    resolved_report_path.parent.mkdir(parents=True, exist_ok=True)
-    resolved_report_path.write_text(markdown, encoding="utf-8")
+    usage = getattr(prepared, "http_budget", None)
+    with http_budget_delivery_stage(usage, "preparing_report"):
+        markdown = render_bootstrap_run_markdown(
+            results,
+            catalog=report_catalog,
+            max_depth=effective_max_depth,
+            max_pages=effective_max_pages,
+            max_files=effective_max_files,
+            download_files=download_files,
+            refresh_existing=refresh_existing,
+        )
+    with http_budget_delivery_stage(usage, "writing_report"):
+        resolved_report_path = (
+            Path(report_path)
+            if report_path
+            else build_bootstrap_report_path(report_catalog)
+        )
+        resolved_report_path.parent.mkdir(parents=True, exist_ok=True)
+        resolved_report_path.write_text(markdown, encoding="utf-8")
 
     resolved_summary_path: Path | None = None
     if include_summary:
-        if scope_path is None:
-            scope_path = prepared.scope_path
-        resolved_summary_path = (
-            Path(summary_path)
-            if summary_path
-            else settings.data_dir
-            / "reports"
-            / f"bootstrap_scope_summary_{plan.site_key}_{datetime.now().astimezone().date().isoformat()}.md"
-        )
-        storage = Storage(settings.db_path)
-        try:
-            summary = summarize_monitor_scope_bootstrap(
-                scope_path,
-                storage=storage,
-                run_id=results[0].run_id if results else None,
-                plan=plan,
+        with http_budget_delivery_stage(usage, "writing_summary"):
+            if scope_path is None:
+                scope_path = prepared.scope_path
+            resolved_summary_path = (
+                Path(summary_path)
+                if summary_path
+                else settings.data_dir
+                / "reports"
+                / f"bootstrap_scope_summary_{plan.site_key}_{datetime.now().astimezone().date().isoformat()}.md"
             )
-        finally:
-            storage.close()
-        resolved_summary_path.parent.mkdir(parents=True, exist_ok=True)
-        resolved_summary_path.write_text(
-            render_bootstrap_summary_markdown(summary), encoding="utf-8"
-        )
+            storage = Storage(settings.db_path)
+            try:
+                summary = summarize_monitor_scope_bootstrap(
+                    scope_path,
+                    storage=storage,
+                    run_id=results[0].run_id if results else None,
+                    plan=plan,
+                )
+            finally:
+                storage.close()
+            resolved_summary_path.parent.mkdir(parents=True, exist_ok=True)
+            resolved_summary_path.write_text(
+                render_bootstrap_summary_markdown(summary), encoding="utf-8"
+            )
 
     return ScopeBootstrapArtifacts(
         plan=plan,
@@ -1224,6 +1324,7 @@ def run_scope(
     acquisition_profile_path: str | Path | None = None,
     site_skill_root: str | Path | None = None,
     prepared: PreparedScopeExecution | None = None,
+    http_budget: HttpBudgetSpec | None = None,
 ) -> ScopeRunArtifacts:
     if prepared is None:
         if scope_path is None:
@@ -1236,9 +1337,28 @@ def run_scope(
             max_pages=max_pages,
             max_files=max_files,
             site_skill_root=site_skill_root,
+            **({"http_budget": http_budget} if http_budget is not None else {}),
         )
-    elif prepared.operation != "run":
-        raise ValueError("prepared authority is not for incremental run")
+    elif prepared.operation != "run" or http_budget is not None:
+        raise ValueError("incremental run requires its own prepared authority and HTTP allowance")
+    usage = getattr(prepared, "http_budget", None)
+    with usage.activate(finish=True) if usage is not None else nullcontext():
+        artifacts = _run_prepared_scope(prepared, download_files=download_files, report_path=report_path)
+        if usage is not None:
+            result = artifacts.result
+            if result.status == "failed":
+                usage.finish("operation_failed")
+            elif result.page_failures or result.file_failures:
+                usage.finish("partial")
+    if usage is not None:
+        artifacts.http_budget = usage.receipt()
+        artifacts._http_budget_operation = usage
+    return artifacts
+
+
+def _run_prepared_scope(
+    prepared: PreparedScopeExecution, *, download_files: bool, report_path: str | Path | None,
+) -> ScopeRunArtifacts:
     prepared.validate_admitted_seed()
     plan = prepared.plan
     effective_plan = prepared.effective_plan
@@ -1246,6 +1366,7 @@ def run_scope(
     effective_max_pages = effective_plan.max_pages
     effective_max_files = effective_plan.max_files
     acquisition_gateway = prepared.acquisition_gateway
+    usage = getattr(prepared, "http_budget", None)
     storage = None
     processor = None
     crawl = None
@@ -1253,17 +1374,28 @@ def run_scope(
     stage = "closing_resources"
 
     def delivery_error(cause: BaseException, failure_stage: str) -> ArchiveRunDeliveryError | None:
-        if archive_backed and crawl is not None:
-            return ArchiveRunDeliveryError(
-                prepared.scope_path, crawl.scope.id, crawl.run.id, failure_stage, cause,
-            )
+        if crawl is not None:
+            if archive_backed:
+                return ArchiveRunDeliveryError(
+                    prepared.scope_path, crawl.scope.id, crawl.run.id, failure_stage, cause,
+                    http_budget=usage,
+                )
+            if usage is not None:
+                usage.record_delivery_failure(
+                    cause, failure_stage, scope_id=crawl.scope.id, run_id=crawl.run.id,
+                )
         return None
 
     try:
         storage = Storage(settings.db_path)
         processor = DocumentProcessor(storage=storage) if download_files else None
-        _, stored_scope = find_scope_for_plan(storage, plan)
-        _check_resolved_scope_id(getattr(prepared, "expected_scope_id", None), stored_scope.id)
+        expected_scope_id = getattr(prepared, "expected_scope_id", None)
+        if usage is None:
+            _, stored_scope = find_scope_for_plan(storage, plan)
+            _check_resolved_scope_id(expected_scope_id, stored_scope.id)
+        else:
+            _, stored_scope = find_exact_scope_for_plan(storage, plan, expected_scope_id=expected_scope_id)
+            usage.bind(scope_key=scope_identity_fingerprint(stored_scope), scope_id=stored_scope.id)
         if stored_scope.baseline_run_id is not None:
             archive_backed = historical_baseline_for_plan(storage, plan, stored_scope) is not None
         scoped_run = CrawlScope(
@@ -1291,6 +1423,8 @@ def run_scope(
             crawl = tree.run_scope(
                 scoped_run, institution=plan.display_name, download_files=download_files
             )
+        if usage is not None:
+            usage.bind(run_id=crawl.run.id)
         stage = "preparing_report"
         result = RunResult(
             catalog=plan.catalog,
@@ -1315,6 +1449,7 @@ def run_scope(
     except CommittedTreeRunError as exc:
         raise ArchiveRunDeliveryError(
             prepared.scope_path, exc.result.scope.id, exc.result.run.id, "closing_transaction", exc.failure,
+            http_budget=usage,
         ) from exc.failure
     except BaseException as exc:
         if error := delivery_error(exc, stage):
@@ -1417,6 +1552,29 @@ def export_manifest(
     manifest_json_path: str | Path | None = None,
     acquisition_profile_path: str | Path | None = None,
     capture_attempt_path: str | Path | None = None,
+    http_budget: HttpBudgetSpec | None = None,
+    _defer_http_budget_finish: bool = False,
+    _expected_scope_id: int | None = None,
+) -> ManifestArtifacts:
+    usage = begin_http_budget(http_budget, "local_export")
+    with usage.activate(finish=not _defer_http_budget_finish) if usage is not None else nullcontext():
+        artifacts = _export_manifest(
+            scope_path=scope_path, run_id=run_id, yaml_path=yaml_path,
+            report_path=report_path, manifest_json_path=manifest_json_path,
+            acquisition_profile_path=acquisition_profile_path,
+            capture_attempt_path=capture_attempt_path, http_budget=usage,
+            expected_scope_id=_expected_scope_id,
+        )
+    if usage is not None:
+        artifacts.http_budget = usage.receipt()
+        artifacts._http_budget_operation = usage
+    return artifacts
+
+
+def _export_manifest(
+    *, scope_path, run_id, yaml_path, report_path, manifest_json_path,
+    acquisition_profile_path, capture_attempt_path, http_budget: HttpBudgetOperation | None,
+    expected_scope_id: int | None,
 ) -> ManifestArtifacts:
     storage = Storage(settings.db_path)
     try:
@@ -1426,22 +1584,30 @@ def export_manifest(
             run_id=run_id,
             acquisition_profile_path=acquisition_profile_path,
             capture_attempt_path=capture_attempt_path,
+            **({"http_budget": http_budget} if http_budget is not None else {}),
+            expected_scope_id=expected_scope_id,
+        )
+        manifest_key = (
+            f"{manifest.site_key}-{http_budget.operation_id}" if http_budget is not None else manifest.site_key
         )
         resolved_yaml_path = (
-            Path(yaml_path) if yaml_path else build_default_manifest_yaml_path(manifest.site_key)
+            Path(yaml_path) if yaml_path else build_default_manifest_yaml_path(manifest_key)
         )
         resolved_report_path = (
-            Path(report_path) if report_path else build_default_manifest_report_path(manifest.site_key)
+            Path(report_path) if report_path else build_default_manifest_report_path(manifest_key)
         )
         resolved_json_path = (
-            Path(manifest_json_path) if manifest_json_path else build_default_manifest_json_path(manifest.site_key)
+            Path(manifest_json_path) if manifest_json_path else build_default_manifest_json_path(manifest_key)
         )
         rendered_yaml = render_manifest_yaml(manifest).replace("\n", os.linesep).encode("utf-8")
         rendered_report = render_manifest_markdown(manifest).replace("\n", os.linesep).encode("utf-8")
+        if http_budget is not None:
+            expected_scope_id = manifest.scope_id
         manifest_json = build_web_listening_manifest_v1(
             scope_path,
             storage=storage,
-            run_id=run_id,
+            run_id=manifest.run_id if expected_scope_id is not None else run_id,
+            expected_scope_id=expected_scope_id,
             yaml_path=resolved_yaml_path,
             report_path=resolved_report_path,
             manifest_json_path=resolved_json_path,
@@ -1452,13 +1618,21 @@ def export_manifest(
             rendered_report=rendered_report,
         )
     finally:
-        storage.close()
-    resolved_yaml_path.parent.mkdir(parents=True, exist_ok=True)
-    resolved_report_path.parent.mkdir(parents=True, exist_ok=True)
-    resolved_json_path.parent.mkdir(parents=True, exist_ok=True)
-    resolved_yaml_path.write_bytes(rendered_yaml)
-    resolved_report_path.write_bytes(rendered_report)
-    resolved_json_path.write_text(render_web_listening_manifest_json(manifest_json), encoding="utf-8")
+        with http_budget_delivery_stage(http_budget, "closing_resources"):
+            storage.close()
+    for path, stage in (
+        (resolved_yaml_path, "writing_yaml"),
+        (resolved_report_path, "writing_report"),
+        (resolved_json_path, "writing_json"),
+    ):
+        with http_budget_delivery_stage(http_budget, stage):
+            path.parent.mkdir(parents=True, exist_ok=True)
+    with http_budget_delivery_stage(http_budget, "writing_yaml"):
+        resolved_yaml_path.write_bytes(rendered_yaml)
+    with http_budget_delivery_stage(http_budget, "writing_report"):
+        resolved_report_path.write_bytes(rendered_report)
+    with http_budget_delivery_stage(http_budget, "writing_json"):
+        resolved_json_path.write_text(render_web_listening_manifest_json(manifest_json), encoding="utf-8")
     return ManifestArtifacts(
         manifest=manifest,
         yaml_path=resolved_yaml_path,

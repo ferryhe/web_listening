@@ -453,6 +453,16 @@ class TreeCrawlResult:
     archive_coverage_note: str = ""
 
 
+def tree_run_was_committed(storage: Storage, result: TreeCrawlResult) -> bool:
+    if storage.execution_transaction_active:
+        return False
+    try:
+        # A rolled-back ID can be reused by another writer. Match the exact run.
+        return storage.get_crawl_run(result.run.id) == result.run
+    except Exception:
+        return False
+
+
 class CommittedTreeRunError(RuntimeError):
     """The exact crawl committed, but returning it failed during transaction cleanup."""
 
@@ -966,14 +976,16 @@ class TreeCrawler:
         try:
             self.storage.commit_execution_transaction()
         except BaseException as exc:
-            if archive_receipt is not None and not self.storage.execution_transaction_active:
-                try:
-                    persisted = self.storage.get_crawl_run(result.run.id)
-                except Exception:
-                    persisted = None
-                # A rolled-back ID can be reused by another writer. Match the exact run.
-                if persisted == result.run:
+            from web_listening.blocks.http_budget import current_http_budget
+
+            usage = current_http_budget()
+            if (archive_receipt is not None or usage is not None) and tree_run_was_committed(self.storage, result):
+                if archive_receipt is not None:
                     raise CommittedTreeRunError(result, exc) from exc
+                if usage is not None:
+                    usage.record_delivery_failure(
+                        exc, "closing_transaction", scope_id=result.scope.id, run_id=result.run.id,
+                    )
             raise
         return result
 

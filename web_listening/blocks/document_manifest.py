@@ -21,8 +21,14 @@ from web_listening.blocks.diff import (
     extract_page_links,
     find_document_links,
 )
+from web_listening.blocks.http_budget import HttpBudgetOperation
 from web_listening.blocks.monitor_scope_planner import load_monitor_scope_plan
-from web_listening.blocks.scope_lookup import find_scope_for_plan, historical_baseline_for_plan
+from web_listening.blocks.scope_lookup import (
+    find_exact_scope_for_plan,
+    find_scope_for_plan,
+    historical_baseline_for_plan,
+    scope_identity_fingerprint,
+)
 from web_listening.blocks.section_discovery import render_yaml
 from web_listening.blocks.storage import Storage
 from web_listening.blocks.tree_crawler import (
@@ -692,9 +698,15 @@ def build_scope_document_manifest(
     acquisition_profile_path: str | Path | None = None,
     capture_attempt_path: str | Path | None = None,
     precomputed_acquisition_evidence: dict | None = None,
+    http_budget: HttpBudgetOperation | None = None,
+    expected_scope_id: int | None = None,
 ) -> ScopeDocumentManifest:
     plan = load_monitor_scope_plan(scope_path)
-    site, scope = find_scope_for_plan(storage, plan)
+    if http_budget is not None:
+        http_budget.bind(scope_key=scope_identity_fingerprint(plan))
+        site, scope = find_exact_scope_for_plan(storage, plan, expected_scope_id=expected_scope_id)
+    else:
+        site, scope = find_scope_for_plan(storage, plan, expected_scope_id=expected_scope_id)
     resolved_run_id = run_id if run_id is not None else scope.baseline_run_id
     if resolved_run_id is None:
         raise ValueError(f"Scope `{scope.id}` does not have a baseline run yet.")
@@ -707,6 +719,8 @@ def build_scope_document_manifest(
         raise ValueError("Requested run does not belong to this scope")
 
     receipt = historical_baseline_for_plan(storage, plan, scope)
+    if http_budget is not None:
+        http_budget.bind(scope_id=scope.id, run_id=resolved_run_id)
     documents = storage.list_scope_documents(
         scope.id, run_id=resolved_run_id, include_legacy_fallback=False
     )
@@ -842,6 +856,7 @@ def build_web_listening_manifest_v1(
     precomputed_acquisition_evidence: dict | None = None,
     rendered_yaml: bytes | None = None,
     rendered_report: bytes | None = None,
+    expected_scope_id: int | None = None,
 ) -> dict:
     """Build the reviewed web-listening-manifest.v1 JSON payload.
 
@@ -850,7 +865,7 @@ def build_web_listening_manifest_v1(
     can still supply paths to compatibility files already on disk.
     """
     plan = load_monitor_scope_plan(scope_path)
-    site, scope = find_scope_for_plan(storage, plan)
+    site, scope = find_scope_for_plan(storage, plan, expected_scope_id=expected_scope_id)
     resolved_run_id = run_id if run_id is not None else scope.baseline_run_id
     if resolved_run_id is None:
         raise ValueError(f"Scope `{scope.id}` does not have a baseline run yet.")
@@ -1158,6 +1173,7 @@ def build_web_listening_manifest_v1(
         acquisition_profile_path=acquisition_profile_path,
         capture_attempt_path=capture_attempt_path,
         precomputed_acquisition_evidence=acquisition_evidence,
+        expected_scope_id=expected_scope_id,
     ).to_dict()
 
     payload = {

@@ -10,10 +10,13 @@ from web_listening.contracts.access_decision import (
     AccessDecision,
     AccessPolicy,
     AccessRejectionErrorEnvelope,
+    BudgetedAccessRejectionEnvelope,
 )
 
 
-AccessContract = AccessPolicy | AccessDecision | AccessRejectionErrorEnvelope
+AccessContract = (
+    AccessPolicy | AccessDecision | AccessRejectionErrorEnvelope | BudgetedAccessRejectionEnvelope
+)
 
 
 class AccessContractError(ValueError):
@@ -41,6 +44,7 @@ def load_access_contract(path: str | Path) -> AccessContract:
             "access-policy.v1": AccessPolicy,
             "access-decision.v1": AccessDecision,
             "access-rejection-error.v1": AccessRejectionErrorEnvelope,
+            "budgeted-access-rejection.v1": BudgetedAccessRejectionEnvelope,
         }.get(schema_version)
         if model is None:
             raise ValueError("unknown access contract schema_version")

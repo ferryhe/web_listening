@@ -143,7 +143,7 @@ The supported execution interfaces are deliberately aligned:
 
 | Interface | Formal target-read entrypoint | Required authority | Reject/error result |
 |---|---|---|---|
-| CLI | `bootstrap-scope`, `run-scope` | Explicit scope path and acquisition-profile path; scope bindings resolve the Site Skill and compiled plan | Robots-policy reject/error uses exact frozen `access-rejection-error.v1`; later gateway/body failure uses separate stable `governed-read-error.v1`; JSON mode exits nonzero. |
+| CLI | `bootstrap-scope`, `run-scope` | Explicit scope path and acquisition-profile path; scope bindings resolve the Site Skill and compiled plan | Robots-policy reject/error uses `access-rejection-error.v1` directly or inside a budgeted delivery envelope; later gateway/body failure uses separate stable `governed-read-error.v1`; JSON mode exits nonzero. |
 | REST API | `POST /api/v1/monitor-scopes/{scope_id}/bootstrap` and `/run` | Request body supplies `scope_path` and `acquisition_profile_path`; the one sealed authority is admitted before job/Storage mutation and handed unchanged into execution | HTTP 403/502 with the applicable exact robots envelope, or HTTP 502 with the separate governed-read error; neither creates a job row. |
 | MCP | `web_listening_bootstrap_scope`, `web_listening_run_scope` | Explicit `scope_path` and required `acquisition_profile_path` | The same exact robots envelope/reason code or separate governed-read error payload as CLI/API. |
 
@@ -495,6 +495,39 @@ The project authored both HTML files as a factual projection of those selected U
 
 The [pagination replay](tests/fixtures/historical_baseline/archive-a.json) uses separate project-written samples with example URLs. Its [scope](tests/fixtures/historical_baseline/scope.yaml) archives [page A](tests/fixtures/historical_baseline/a.html) and [page 2](tests/fixtures/historical_baseline/page-2.html). Serving [page B](tests/fixtures/historical_baseline/b.html) and the same page 2 to the governed run yields one new report URL. Repeating B yields zero new URLs. The [example receipt](tests/fixtures/historical_baseline/receipt-example.json) records those three runs from one offline replay. The input contract is `HistoricalBaselineArchive.model_json_schema()` in `web_listening.blocks.historical_baseline`. The same module exposes `preview_historical_baseline` and `import_historical_baseline` for Python callers.
 
+### Share one HTTP allowance across formal runs
+
+Supply `--http-budget-id` and `--http-budget-limit` together on `bootstrap-scope`, `run-scope`, or `export-manifest`. The ID names one allocation, such as a source and billing date. Every command in that allocation uses the same fixed total and tracking database. A new process can reopen the ID and use the remaining balance. A different limit for an existing ID is rejected. The sidecar `<tracking database>.http-budget.sqlite` keeps the allowance independent of crawl transactions. Leave the sidecar with the tracking database when moving or backing up the monitor.
+
+A run charges one unit at each outbound HTTP send attempt. It charges cold robots, target pages, every followed redirect hop, retry attempts, and file requests. A robots cache hit and local export use zero. DNS or connection failure before HTTP sends uses zero. A failed response or an interrupted socket write after a send attempt starts uses one. A final governance check that refuses the request before any HTTP bytes yields a zero-use `not_sent` event. A process killed at the send boundary can leave a reserved unit whose send cannot be confirmed. The allowance retains that debit and reports it as unconfirmed. Page, file, and per-origin content limits still apply independently. Before assigning an existing target-content slot, the gateway holds a provisional unit from the shared allowance. If it can confirm that no HTTP send began, it releases the provisional unit. The saved allowance is shared across processes, while the robots cache keeps its existing gateway lifetime.
+
+The JSON job receipt is under `artifacts.summary.http_budget`. Budget exhaustion returns `http_budget.exhausted`, a receipt at `http_budget`, and a blocked event identifying the next URL and request kind. A failed seed has no crawl run ID. An incremental run or bootstrap can still identify its registered scope through a read-only exact match. If registration cannot be confirmed, the receipt retains the plan fingerprint and leaves the numeric scope ID empty. A mid-run stop rolls back the unfinished crawl and retains the send evidence. Restart the operation with an available allowance when ready to continue. A new process starts with a fresh robots cache, so a cold origin needs room for both robots and its first target request. Agentic callers resume the same run ID after an allowance stop. Previously used content units and failed attempts stay with that run. An allowance pause after a redirect keeps the already-observed chain and resumes at its next hop. The new gateway uses current access checks and restores the recorded origin window where still relevant. A changed authority that cannot validate the saved redirect stops before transport. A budgeted governed transport failure such as a timeout includes its own receipt and saves that failure code as its stop reason. If a bootstrap or incremental run commits but delivery fails, the saved receipt records the failed delivery stage. Ordinary errors expose the budget operation ID in the REST header, CLI artifacts summary, or MCP metadata. A persisted REST failure job links the same operation and includes the crawl run only after verifying that the run completed under the recorded scope. Archive-backed recovery responses include it in the artifacts summary. A bootstrap with recorded child failures reports `partial` in its HTTP receipt and keeps its crawl status.
+
+Use `http-budget-status --http-budget-id ID --json` to read saved receipts. Add `--operation-id` to select a specific attempt. Each receipt records the allocation, scope fingerprint, scope and run IDs when available, balance, and ordered events with the kind, redirect hop, and retry ordinal. `used_before` shows the units already charged when that operation began. `used_this_operation` includes its attempted and unconfirmed sends. `total_used` and `remaining` are the shared allocation at the time the receipt is read. Concurrent operations can move that balance while another operation runs. For Agentic reads, `content` means the request is within the page-or-file scope and its kind is still unknown. Approved file paths or recognizable file names give evidence before a response. An approved successful response's MIME type refines only the sent hops of that logical read attempt. Earlier failed attempts and a blocked next-hop record keep the information available at their stop. A local export is identified by `operation: local_export` and has no send events. If a local export fails, the CLI JSON, MCP, or REST error links to the zero-use receipt. Once the source scope and run are validated, their identities remain available in the receipt even if writing an output or its job record fails. The receipt format is `HttpBudgetReceipt.model_json_schema()` in `web_listening.blocks.http_budget`.
+
+This example starts with two approved directories already initialized and an unused allowance of 30. The two directory polls use two sends each. The download run uses four sends (robots, directory, PDF URL, and its destination). That leaves 22 for the same source. The [fixed 30-request replay](tests/test_http_budget.py) also bootstraps both directories under that allowance, using four additional sends and leaving 18.
+
+```bash
+allowance="research/2026-12-02"
+profile="reviewed-acquisition-profile.yaml"
+web-listening run-scope --scope-path directory-a.yaml --acquisition-profile-path "$profile" \
+  --http-budget-id "$allowance" --http-budget-limit 30 --json > a-result.json
+web-listening run-scope --scope-path directory-b.yaml --acquisition-profile-path "$profile" \
+  --http-budget-id "$allowance" --http-budget-limit 30 --json > b-result.json
+web-listening run-scope --scope-path directory-b.yaml --acquisition-profile-path "$profile" \
+  --download-files --http-budget-id "$allowance" --http-budget-limit 30 --json > pdf-result.json
+run_id=$(jq -r '.job.run_id' pdf-result.json)
+web-listening export-manifest --scope-path directory-b.yaml --run-id "$run_id" \
+  --http-budget-id "$allowance" --http-budget-limit 30 --json
+web-listening http-budget-status --http-budget-id "$allowance" --json
+```
+
+Each scope file and profile must authorize the planned request and download. A formal directory run can still fetch a discovered file within its file scope when `--download-files` is absent. That flag controls saving the file, so plan earlier polls with that existing acquisition behavior in mind.
+
+The REST bootstrap and run bodies and MCP scope tools accept `http_budget: {"budget_id":"research/2026-12-02","limit":30}`. A rejected REST seed or robots request with an allowance keeps the existing response body and returns its `X-HTTP-Budget-Operation-ID` header for receipt lookup. A rejected CLI bootstrap puts the same identifier in its artifacts summary. The MCP scope tools include it at `meta.http_budget_operation_id`. For a budgeted robots rejection, CLI and MCP return the strict `budgeted-access-rejection.v1` response. Its `http_budget_operation_id` identifies the receipt, and its `rejection` field is the unchanged `access-rejection-error.v1` object. Validate the complete response with `BudgetedAccessRejectionEnvelope.model_json_schema()` or `validate-access-contract`. REST usage history is available at `GET /api/v1/http-budget-status?budget_id=research%2F2026-12-02`. Budgeted REST manifest generation uses an approved plan that matches the requested scope's seed, ranges, and fetch mode. To use the same allowance when first generating a REST manifest, supply both `http_budget_id` and `http_budget_limit` on `GET /api/v1/monitor-scopes/{scope_id}/manifest/latest`. The generation response includes the zero-use receipt at `job.artifact_summary.http_budget` and its operation ID in `X-HTTP-Budget-Operation-ID`. A later read returns the saved job as historical evidence and creates no new allowance operation. Its receipt retains the original delivery stop and balance snapshot even if the artifact becomes available later. The request still checks supplied parameters and rejects a registered ID with a different limit. Scoped article reads accept the same object through REST or MCP and the same two flags through `fetch-article-content`. Their result receipt is at `meta.http_budget`. Its numeric scope ID is filled after a read-only match against the registered seed, ranges, and fetch mode. A read without usable content records the existing stop reason, and a successful article extraction records `completed`. A successful response with a document MIME type records a download even when the URL has no file extension. The staged Python scope service accepts `HttpBudgetSpec`. Governed gateway and Agentic Python callers can use one `with HttpBudget(...).operation(...)` context for each operation and reopen the same allocation for a later step.
+
+Formal receipts derive their scope key from the effective seed, approved page and file ranges, and fetch mode. This identifies the requested scope even before it has a registered numeric ID. Default paths for a budgeted manifest include its operation ID. Each saved job can keep its own files when the same site exports another directory or run. Explicit output paths keep their supplied names.
+
 ### Directory entry changes
 
 The `web-listening-manifest.v1` JSON can include `extensions.directory_entries` for the selected run. Each row records a labeled HTTP(S) link from a successfully captured directory page. The URL items in `discovered_items` keep their existing identity and format. A target can have multiple directory rows with different labels, parent pages, or clearly established contexts.
@@ -553,6 +586,7 @@ The offline replay of the [baseline](tests/fixtures/directory_entries_a.html) an
 - `run-scope` — perform a later governed change-detection run.
 - `report-scope` — produce a scope tracking report.
 - `export-manifest` — export document and `web-listening-manifest.v1` handoff artifacts.
+- `http-budget-status` — read shared HTTP allowance receipts.
 - `create-monitor-task` — create the monitoring-intent artifact.
 - `export-tracking-report` — export tracking output from stored evidence.
 
@@ -596,7 +630,7 @@ Install the `mcp` extra and run `web-listening-mcp` for stdio transport. The ser
 10. `web_listening_get_job`
 11. `web_listening_read_artifact`
 
-MCP tool responses use the stable `web-listening-tool-result.v1` envelope where applicable. `web_listening_bootstrap_scope` and `web_listening_run_scope` require `acquisition_profile_path`; a robots-policy rejection/error instead returns the exact frozen `access-rejection-error.v1` envelope, while a non-robots gateway or bounded-body execution failure returns the independent `governed-read-error.v1` payload without inventing a frozen access-decision reason code. Acquisition fallback and recommendation surfaces can discover or rank candidates, but cannot read target content or supersede governed scope authority.
+MCP tool responses use the stable `web-listening-tool-result.v1` envelope where applicable. `web_listening_bootstrap_scope` and `web_listening_run_scope` require `acquisition_profile_path`; a robots-policy rejection/error returns the frozen `access-rejection-error.v1` either directly or inside `budgeted-access-rejection.v1` with an active allowance. A non-robots gateway or bounded-body execution failure returns the independent `governed-read-error.v1` payload without inventing a frozen access-decision reason code. Acquisition fallback and recommendation surfaces can discover or rank candidates, but cannot read target content or supersede governed scope authority.
 
 ## REST API
 
@@ -617,6 +651,7 @@ Stable machine contracts in the current surface include:
 - `access-policy.v1` and `access-decision.v1` (frozen in 1.2 and enforced by all supported 2.0 target reads)
 - `access-decision-proof.v1` (finite per-consumed-redirect authorization embedded by `access-decision.v1`)
 - `access-rejection-error.v1` (shared strict reject/error envelope)
+- `budgeted-access-rejection.v1` (CLI and MCP delivery of a frozen rejection with its budget operation ID)
 - `site-diagnostic.v1` (additive in 1.1; producer-only planning evidence)
 - `site-skill.v1`
 - `capture-request.v1`

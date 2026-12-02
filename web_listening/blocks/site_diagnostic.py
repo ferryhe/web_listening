@@ -15,7 +15,7 @@ import uuid
 import zlib
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import suppress
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -25,6 +25,7 @@ from xml.etree import ElementTree
 
 from pydantic import ValidationError
 
+from web_listening.blocks.http_budget import HttpBudgetError
 from web_listening.contracts._protocol import validate_domain
 from web_listening.contracts.site_diagnostic import (
     BODY_TLS_POLICY_OUTCOME,
@@ -225,6 +226,7 @@ class SafePinnedTransport:
         identity_sha256: str,
         progress: Callable[[], None] | None = None,
         timeout_seconds: float | None = None,
+        send_authorization: Callable[[Callable[[], None]], AbstractContextManager[None]] | None = None,
     ) -> RawHttpResponse:
         del identity_sha256  # The caller records and checks it; it is never sent as a header.
         effective_timeout = self.timeout
@@ -481,10 +483,19 @@ class SafePinnedTransport:
             putheader(connection, "User-Agent", user_agent)
             putheader(connection, "Accept-Encoding", "identity, gzip")
             putheader(connection, "Connection", "close")
-            if progress is not None:
-                progress()
-            _FROZEN_SAFE_PINNED_VALIDATE_RUNTIME(self)
-            endheaders(connection)
+
+            def validate_send() -> None:
+                if progress is not None:
+                    progress()
+                _FROZEN_SAFE_PINNED_VALIDATE_RUNTIME(self)
+
+            if send_authorization is None:
+                validate_send()
+                endheaders(connection)
+            else:
+                # The ledger can wait for another writer. Recheck before the HTTP bytes.
+                with send_authorization(validate_send):
+                    endheaders(connection)
             response = getresponse(connection)
             _FROZEN_SAFE_PINNED_VALIDATE_RUNTIME(self)
             if dispatch is not None and (
@@ -512,7 +523,7 @@ class SafePinnedTransport:
                         response.close()
                         connection.close()
                     raise
-        except TransportFailure:
+        except (TransportFailure, HttpBudgetError):
             raise
         except ssl.SSLError as exc:
             classifier = (

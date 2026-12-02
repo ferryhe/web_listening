@@ -24,6 +24,14 @@ from web_listening.blocks.access_gateway import (
     AccessGatewayRedirectError,
     AccessGatewayTransportError,
 )
+from web_listening.blocks.http_budget import (
+    EXHAUSTED,
+    HttpBudgetError,
+    HttpBudgetExhausted,
+    HttpBudgetLimitConflict,
+    current_http_budget,
+    note_http_response,
+)
 from web_listening.blocks.site_diagnostic import (
     BodyFailure,
     RawHttpResponse,
@@ -34,6 +42,8 @@ from web_listening.blocks.site_diagnostic import (
 from web_listening.contracts.access_decision import (
     AccessDecision,
     AccessRejectionErrorEnvelope,
+    BudgetedAccessRejectionEnvelope,
+    RedirectHop,
 )
 from web_listening.contracts.site_diagnostic import (
     DiagnosticIdentity,
@@ -53,9 +63,12 @@ class AccessRejectedError(RuntimeError):
         super().__init__(envelope.message)
         self.decision = decision
         self.envelope = envelope
+        usage = current_http_budget()
+        self.http_budget_operation_id = usage.operation_id if usage is not None else None
 
 
 GOVERNED_READ_RUNTIME_ERRORS = (
+    HttpBudgetError,
     AccessGatewayError,
     BodyFailure,
 )
@@ -65,34 +78,52 @@ ROLLBACK_REQUIRED_READ_ERRORS = (
 )
 
 
+def governed_read_failure_details(
+    error: AccessGatewayError | BodyFailure | HttpBudgetError,
+) -> tuple[str, bool]:
+    if isinstance(error, HttpBudgetExhausted):
+        return EXHAUSTED, False
+    if isinstance(error, HttpBudgetError):
+        return "http_budget.ledger_error", False
+    if isinstance(error, AccessGatewayTransportError):
+        return f"gateway.transport.{error.kind}", error.retryable
+    if isinstance(error, AccessGatewayOriginError):
+        return "gateway.origin", False
+    if isinstance(error, AccessGatewayRedirectError):
+        return "gateway.redirect", False
+    if isinstance(error, AccessGatewayBudgetError):
+        return "gateway.budget", False
+    if isinstance(error, AccessGatewayPolicyError):
+        return "gateway.policy", False
+    if isinstance(error, BodyFailure):
+        return f"body.{error.reason}", error.retryable
+    return "gateway.error", False
+
+
 def governed_read_failure_payload(
-    error: AccessGatewayError | BodyFailure,
+    error: AccessGatewayError | BodyFailure | HttpBudgetError,
 ) -> dict[str, object]:
     """Render a stable non-robots failure without changing the frozen #49 contract."""
-    retryable = False
-    if isinstance(error, AccessGatewayTransportError):
-        error_code = f"gateway.transport.{error.kind}"
-        retryable = error.retryable
-    elif isinstance(error, AccessGatewayOriginError):
-        error_code = "gateway.origin"
-    elif isinstance(error, AccessGatewayRedirectError):
-        error_code = "gateway.redirect"
-    elif isinstance(error, AccessGatewayBudgetError):
-        error_code = "gateway.budget"
-    elif isinstance(error, AccessGatewayPolicyError):
-        error_code = "gateway.policy"
-    elif isinstance(error, BodyFailure):
-        error_code = f"body.{error.reason}"
-        retryable = error.retryable
-    else:
-        error_code = "gateway.error"
-    return {
+    error_code, retryable = governed_read_failure_details(error)
+    result: dict[str, object] = {
         "schema_version": "governed-read-error.v1",
-        "error_type": type(error).__name__.lstrip("_"),
+        "error_type": (
+            HttpBudgetError.__name__ if isinstance(error, HttpBudgetLimitConflict) else type(error).__name__.lstrip("_")
+        ),
         "error_code": error_code,
-        "message": "governed target read failed",
+        "message": str(error) if isinstance(error, HttpBudgetError) else "governed target read failed",
         "retryable": retryable,
     }
+    usage = (
+        error.usage if isinstance(error, HttpBudgetExhausted)
+        else getattr(error, "http_budget_usage", None)
+    )
+    if usage is not None:
+        try:
+            result["http_budget"] = usage.receipt()
+        except HttpBudgetError:
+            result["http_budget_operation_id"] = usage.operation_id
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +213,7 @@ class GovernedReadGateway:
             Callable[[str, AccessDecision], Callable[[], None] | None] | None
         ) = None,
         timeout_seconds: float | None = None,
+        _redirect_hops: tuple[RedirectHop, ...] = (),
     ) -> GovernedReadResult:
         with self.__runtime_lock:
             dispatch = self.__runtime_dispatch
@@ -208,6 +240,7 @@ class GovernedReadGateway:
         ) -> bytes:
             nonlocal body_evidence
             dispatch.validate_runtime(self)
+            note_http_response(raw.status, raw.headers)
             try:
                 body_evidence = dispatch.read_bounded_body(
                     raw,
@@ -234,6 +267,7 @@ class GovernedReadGateway:
             consume=consume,
             before_target_request=before_target_request,
             timeout_seconds=timeout_seconds,
+            **({"_redirect_hops": _redirect_hops} if _redirect_hops else {}),
         )
         dispatch.validate_runtime(self)
         if result.value is None or result.response is None:
@@ -480,6 +514,7 @@ class MockClientReadGateway:
             Callable[[str, AccessDecision], Callable[[], None] | None] | None
         ) = None,
         timeout_seconds: float | None = None,
+        _redirect_hops: tuple[RedirectHop, ...] = (),
     ) -> GovernedReadResult:
         normalized_url, origin = normalize_http_url(url)
         with self._state_lock:
@@ -490,6 +525,7 @@ class MockClientReadGateway:
             max_body_bytes=max_body_bytes,
             before_target_request=before_target_request,
             timeout_seconds=timeout_seconds,
+            **({"_redirect_hops": _redirect_hops} if _redirect_hops else {}),
         )
         if result.final_url == normalized_url and normalized_url != url:
             return replace(result, final_url=url)
@@ -684,9 +720,21 @@ def build_runtime_read_gateway(
 
 def access_rejection_payload(
     error: AccessRejectedError | AccessRejectionErrorEnvelope,
+    *,
+    include_budget_operation_id: bool = False,
 ) -> dict[str, object]:
-    """Return the exact frozen envelope used by every supported interface."""
+    """Deliver the frozen rejection directly or in its budget correlation envelope."""
     envelope = error.envelope if isinstance(error, AccessRejectedError) else error
+    if (
+        include_budget_operation_id
+        and isinstance(error, AccessRejectedError)
+        and error.http_budget_operation_id is not None
+    ):
+        return BudgetedAccessRejectionEnvelope(
+            schema_version="budgeted-access-rejection.v1",
+            http_budget_operation_id=error.http_budget_operation_id,
+            rejection=envelope,
+        ).model_dump(mode="json")
     return envelope.model_dump(mode="json")
 
 

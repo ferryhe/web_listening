@@ -552,6 +552,14 @@ class AccessRejectionErrorEnvelope(StrictContractModel):
         return self
 
 
+class BudgetedAccessRejectionEnvelope(StrictContractModel):
+    """Deliver a frozen access rejection alongside its HTTP allowance operation."""
+
+    schema_version: Literal["budgeted-access-rejection.v1"]
+    http_budget_operation_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    rejection: AccessRejectionErrorEnvelope
+
+
 class RequestSlotReservation(StrictContractModel):
     status: Literal["reserved"]
     request_slot_ordinal: int = Field(ge=1, le=MAX_RESERVATION_ORDINAL)
@@ -1172,6 +1180,7 @@ __all__ = [
     "AccessDecisionEvidence",
     "AccessPolicy",
     "AccessRejectionErrorEnvelope",
+    "BudgetedAccessRejectionEnvelope",
     "OriginPacingBudgetReservation",
     "RedirectAccessProof",
     "RedirectHop",

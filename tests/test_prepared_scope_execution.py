@@ -4966,20 +4966,25 @@ def test_historical_fatal_run_rolls_back_before_a_healthy_retry(tmp_path: Path, 
 
 
 
+@pytest.mark.parametrize("budgeted", [False, True])
+@pytest.mark.parametrize("archived", [False, True])
 @pytest.mark.parametrize(("surface", "failure_mode", "stage"), [
+    ("cli", "prepare_report", "preparing_report"),
     ("cli", "report", "writing_report"),
     ("cli", "gateway_cleanup", "closing_resources"),
     ("cli", "storage_cleanup", "closing_resources"),
     ("cli", "commit_cleanup", "closing_transaction"),
     ("cli", "job", "persisting_job"),
     ("api", "report", "writing_report"),
+    ("api", "job", "persisting_job"),
     ("mcp", "report", "writing_report"),
-    ("legacy", "report", "runtime"),
+    ("mcp", "job", "persisting_job"),
 ])
-def test_historical_committed_run_delivery_failure_can_recover_original_b(
-    tmp_path: Path, monkeypatch, surface, failure_mode, stage,
+def test_committed_run_delivery_failure_keeps_its_contract_and_ledger(
+    tmp_path: Path, monkeypatch, surface, failure_mode, stage, archived, budgeted,
 ):
     from web_listening.blocks import job_orchestration
+    from web_listening.blocks.http_budget import HttpBudgetSpec, default_http_budget_path, read_http_budget
     from web_listening.mcp.tools import web_listening_run_scope
 
     samples = Path(__file__).parent / "fixtures" / "historical_baseline"
@@ -4999,7 +5004,7 @@ def test_historical_committed_run_delivery_failure_can_recover_original_b(
         failing_path.mkdir()
     transport = _Transport({
         "https://example.com/robots.txt": (404, b"", {}),
-        seed: (200, first if surface == "legacy" else current, headers),
+        seed: (200, current if archived else first, headers),
         page_two: (200, (samples / "page-2.html").read_bytes(), headers),
     })
     failure_enabled = False
@@ -5018,7 +5023,7 @@ def test_historical_committed_run_delivery_failure_can_recover_original_b(
     monkeypatch.setattr(staged_workflow.settings, "db_path", db)
     monkeypatch.setattr(staged_workflow.settings, "data_dir", tmp_path)
     monkeypatch.setattr(staged_workflow, "_compile_acquisition_gateway", compile_gateway)
-    if surface == "legacy":
+    if not archived:
         baseline = _historical_cli(
             scope_path, "bootstrap-scope", "--acquisition-profile-path", str(profile),
             "--report-path", str(tmp_path / "bootstrap.md"),
@@ -5030,6 +5035,15 @@ def test_historical_committed_run_delivery_failure_can_recover_original_b(
         )["baseline"]
         assert not transport.requests
     scope_id = baseline["scope_id"]
+    transport.requests.clear()
+    if failure_mode == "prepare_report":
+        create_run_result = staged_workflow.RunResult
+
+        def fail_run_result(**fields):
+            fail_if_enabled()
+            return create_run_result(**fields)
+
+        monkeypatch.setattr(staged_workflow, "RunResult", fail_run_result)
     if failure_mode == "storage_cleanup":
         open_storage = Storage.__init__
         close_storage = Storage.close
@@ -5068,30 +5082,63 @@ def test_historical_committed_run_delivery_failure_can_recover_original_b(
         monkeypatch.setattr(job_orchestration, "persist_job_result", persist_or_fail)
 
     failure_enabled = True
+    allowance = HttpBudgetSpec(budget_id="delivery-current", limit=30) if budgeted else None
+    operation_header = None
     if surface == "api":
         response = TestClient(create_app()).post(
             f"/api/v1/monitor-scopes/{scope_id}/run",
             json={
                 "scope_path": str(scope_path), "acquisition_profile_path": str(profile),
                 "report_path": str(failing_path),
+                **({"http_budget": allowance.model_dump()} if allowance is not None else {}),
             },
         )
         assert response.status_code == 500
         failure = response.json()
+        operation_header = response.headers.get("X-HTTP-Budget-Operation-ID")
     elif surface == "mcp":
         failure = web_listening_run_scope(
             str(scope_path), acquisition_profile_path=str(profile), report_path=str(failing_path),
+            **({"http_budget": allowance} if allowance is not None else {}),
         )
     else:
         failure = _historical_cli(
             scope_path, "run-scope", "--acquisition-profile-path", str(profile),
-            "--report-path", str(failing_path), code=1,
+            "--report-path", str(failing_path),
+            *(["--http-budget-id", allowance.budget_id, "--http-budget-limit", str(allowance.limit)]
+              if allowance is not None else []),
+            code=1,
         )
     failure_enabled = False
-    if surface == "legacy":
-        assert failure["error"]["code"] == "runtime.failed" and failure["job"]["run_id"] is None
+    if not archived:
+        if surface == "api":
+            assert list(failure) == ["detail"]
+            assert (failing_path.name if failure_mode == "report" else cause_text) in failure["detail"]
+            operation_id = operation_header
+        elif surface == "mcp":
+            assert failure["ok"] is False
+            assert failure["error"]["code"] == "workflow_run_failed"
+            assert failure["error"]["exception_type"] in {"OSError", "PermissionError", "IsADirectoryError"}
+            operation_id = failure["meta"].get("http_budget_operation_id")
+            assert failure["meta"] == ({"http_budget_operation_id": operation_id} if budgeted else {})
+        else:
+            assert failure["error"]["code"] == "runtime.failed" and failure["job"]["run_id"] is None
+            operation_id = failure["artifacts"]["summary"].get("http_budget_operation_id")
+            assert failure["artifacts"]["summary"] == (
+                {"http_budget_operation_id": operation_id} if budgeted else {}
+            )
         with closing(Storage(db)) as storage:
-            assert storage.get_crawl_run(baseline["run_id"] + 1).status == "completed"
+            run = storage.get_crawl_run(baseline["run_id"] + 1)
+            assert run.scope_id == scope_id and run.status == "completed"
+        if allowance is None:
+            assert operation_id is None and not default_http_budget_path().exists()
+        else:
+            assert operation_id is not None
+            receipt, = read_http_budget(default_http_budget_path(), allowance.budget_id, operation_id=operation_id)
+            assert receipt["run_id"] == run.id and receipt["scope_id"] == scope_id
+            assert receipt["stop_reason"] == stage
+            assert receipt["attempted_this_operation"] == 3 and receipt["remaining"] == 27
+        assert transport.requests == ["https://example.com/robots.txt", seed, page_two]
         return
     assert failure["contract_version"] == "job_delivery.v1"
     assert failure["job"]["status"] == "failed" and failure["job"]["stage"] == stage
@@ -5100,6 +5147,19 @@ def test_historical_committed_run_delivery_failure_can_recover_original_b(
     assert isinstance(run_id, int) and run_id != baseline["run_id"]
     assert failure["error"]["code"] == "scope.run_delivery_failed"
     assert failure["next_action"] == "export_manifest"
+    summary = failure["artifacts"]["summary"]
+    if allowance is None:
+        assert summary == {}
+    else:
+        receipt, = read_http_budget(
+            default_http_budget_path(), allowance.budget_id,
+            operation_id=summary["http_budget_operation_id"],
+        )
+        assert receipt["stop_reason"] == stage
+        assert (receipt["scope_id"], receipt["run_id"]) == (scope_id, run_id)
+        assert receipt["attempted_this_operation"] == 3
+        assert receipt["remaining"] == 27
+        assert transport.requests == ["https://example.com/robots.txt", seed, page_two]
     details = failure["error"]["detail"]
     assert details["run_status"] == "completed"
     assert details["cause"]["type"] in {"OSError", "PermissionError", "IsADirectoryError"}

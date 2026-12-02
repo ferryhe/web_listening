@@ -7,10 +7,12 @@ import binascii
 import hashlib
 import os
 import re
+import sqlite3
 import stat
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
+from typing import Literal
 
 from web_listening.blocks.acquisition_fallback import GOAL_PRESET_QUALITY_GATES
 from web_listening.blocks.acquisition_profile import (
@@ -21,12 +23,21 @@ from web_listening.blocks.acquisition_profile import (
 from web_listening.blocks.acquisition_terminal import DEFAULT_BLOCKED_MARKERS
 from web_listening.blocks.acquisition_tools import validate_http_url
 from web_listening.blocks.diff import extract_links, find_document_links
+from web_listening.blocks.http_budget import (
+    HttpBudgetSpec,
+    begin_http_budget,
+    http_request_context,
+    record_http_cache_hit,
+)
 from web_listening.blocks.governed_read import (
     AccessRejectedError,
     ROLLBACK_REQUIRED_READ_ERRORS,
 )
 from web_listening.blocks.immutable_artifacts import DOCUMENT_MIME_TYPES
+from web_listening.blocks.monitor_scope_planner import MonitorScopePlan
 from web_listening.blocks.normalizer import normalize_html
+from web_listening.blocks.scope_lookup import find_exact_scope_for_plan, scope_identity_fingerprint
+from web_listening.blocks.storage import Storage
 from web_listening.config import settings
 from web_listening.contracts.tool_result import (
     ToolResult,
@@ -294,6 +305,12 @@ def _classify(page, gates):
     return status, body, meta
 
 
+def _article_response_kind(status: int, media_type: str) -> Literal["download"] | None:
+    if 200 <= status < 300 and media_type in DOCUMENT_MIME_TYPES:
+        return "download"
+    return None
+
+
 def _fetch_with_readers(
     url,
     *,
@@ -322,6 +339,7 @@ def _fetch_with_readers(
     )
     attempts = []
     base = {"requested_url": url, "final_url": None, "selected_method": None}
+    reader_attempt = 0
     for tool in READERS:
         adapter = readers.get(tool)
         attempt = {
@@ -388,8 +406,17 @@ def _fetch_with_readers(
                 )
                 attempt.update(skipped=True, reason="in_process_evidence_reused")
                 break
+        reader_attempt += 1
         try:
-            page = reused if reused is not None else adapter.capture(url)
+            kind = "download" if find_document_links([url]) else "page"
+            with http_request_context(
+                kind, attempt=reader_attempt, kind_for_response=_article_response_kind,
+            ):
+                if reused is not None:
+                    record_http_cache_hit(url)
+                    page = reused
+                else:
+                    page = adapter.capture(url)
         except AccessRejectedError as exc:
             # The gateway rejects before this reader has opened target content.
             # Do not expose the provisional reader record as an attempted read.
@@ -587,6 +614,19 @@ def _readers_from_gateway(gateway):
     return readers
 
 
+def _verified_article_scope_id(plan: MonitorScopePlan) -> int | None:
+    db_path = Path(settings.db_path)
+    try:
+        if db_path.is_file():
+            with closing(Storage(db_path, read_only=True)) as storage:
+                _, registered = find_exact_scope_for_plan(storage, plan)
+                return registered.id
+    except (ValueError, OSError, sqlite3.Error):
+        # Registration supplies receipt metadata. It does not authorize this read.
+        pass
+    return None
+
+
 def fetch_article_content(
     url,
     *,
@@ -603,6 +643,7 @@ def fetch_article_content(
     prior_attempts=None,
     before_target_request=None,
     timeout_seconds=None,
+    http_budget: HttpBudgetSpec | None = None,
 ) -> ToolResult:
     """Read one reviewed scope seed using article_content.v1.
 
@@ -716,17 +757,28 @@ def fetch_article_content(
         timeout_seconds=timeout_seconds,
     )
     try:
-        result = _fetch_with_readers(
-            url,
-            profile=resolved,
-            readers=_readers_from_gateway(gateway),
-            site_key=site_key,
-            quality_gates=gates,
-            output_dir=output_dir,
-            inline_content_limit=inline_content_limit,
-            prior_attempts=prior_attempts,
+        scope_id = _verified_article_scope_id(scope) if http_budget is not None else None
+        usage = begin_http_budget(
+            http_budget, "article",
+            scope_key=scope_identity_fingerprint(scope) if http_budget is not None else None,
+            scope_id=scope_id,
         )
-        result.quality_gates.requested = requested
+        with usage.activate(finish=True) if usage is not None else nullcontext():
+            result = _fetch_with_readers(
+                url,
+                profile=resolved,
+                readers=_readers_from_gateway(gateway),
+                site_key=site_key,
+                quality_gates=gates,
+                output_dir=output_dir,
+                inline_content_limit=inline_content_limit,
+                prior_attempts=prior_attempts,
+            )
+            result.quality_gates.requested = requested
+            if usage is not None and not result.has_data:
+                usage.finish(result.stop_reason or "operation_failed")
+        if usage is not None:
+            result.meta["http_budget"] = usage.receipt()
         return result
     finally:
         gateway.close()

@@ -30,6 +30,7 @@ from web_listening.blocks.acquisition_tools import (
     probe_acquisition_url,
     validate_http_url,
 )
+from web_listening.blocks.http_budget import HttpBudgetSpec
 from web_listening.config import settings
 from web_listening.contracts.tool_result import (
     ToolResult,
@@ -170,7 +171,7 @@ def web_listening_recommend_next_tool(
             else "no_available_adapter",
         )
     except AccessRejectedError as exc:
-        return access_rejection_payload(exc)
+        return access_rejection_payload(exc, include_budget_operation_id=True)
     except GOVERNED_READ_RUNTIME_ERRORS as exc:
         return governed_read_failure_payload(exc)
     except Exception as exc:
@@ -247,7 +248,7 @@ def web_listening_acquire_with_fallback(
             message=str(exc),
         )
     except AccessRejectedError as exc:
-        return access_rejection_payload(exc)
+        return access_rejection_payload(exc, include_budget_operation_id=True)
     except GOVERNED_READ_RUNTIME_ERRORS as exc:
         return governed_read_failure_payload(exc)
     except Exception as exc:
@@ -271,10 +272,14 @@ def web_listening_bootstrap_scope(
     report_path: str | None = None,
     summary_path: str | None = None,
     include_summary: bool = False,
+    http_budget: HttpBudgetSpec | None = None,
 ) -> dict[str, Any]:
     """Bootstrap a stored monitor scope and return its persisted job envelope."""
 
+    from web_listening.blocks.staged_workflow import InitialAcquisitionRejected
+
     prepared = None
+    artifacts = None
     try:
         from web_listening.blocks.job_orchestration import persist_job_result
         from web_listening.blocks.staged_workflow import (
@@ -289,6 +294,7 @@ def web_listening_bootstrap_scope(
             max_depth=max_depth,
             max_pages=max_pages,
             max_files=max_files,
+            **({"http_budget": http_budget} if http_budget is not None else {}),
         )
         started = datetime.now(timezone.utc)
         artifacts = staged_bootstrap_scope(
@@ -300,10 +306,11 @@ def web_listening_bootstrap_scope(
             include_summary=include_summary,
         )
         first = artifacts.results[0] if artifacts.results else None
+        receipt = getattr(artifacts, "http_budget", None)
         job = persist_job_result(
             job_type="scope.bootstrap",
-            scope_id=first.scope_id if first else artifacts.plan.scope_id,
-            run_id=first.run_id if first else None,
+            scope_id=receipt["scope_id"] if receipt is not None else (first.scope_id if first else artifacts.plan.scope_id),
+            run_id=receipt["run_id"] if receipt is not None else (first.run_id if first else None),
             produced_artifacts={
                 "scope_path": str(scope_path),
                 "acquisition_profile_path": str(acquisition_profile_path),
@@ -317,18 +324,25 @@ def web_listening_bootstrap_scope(
             accepted_at=started,
             started_at=started,
             finished_at=datetime.now(timezone.utc),
+            **({"http_budget": receipt} if receipt is not None else {}),
         )
         return _tool_result_from_job(job, tool="web_listening_bootstrap_scope")
     except AccessRejectedError as exc:
-        return access_rejection_payload(exc)
+        return access_rejection_payload(exc, include_budget_operation_id=True)
     except GOVERNED_READ_RUNTIME_ERRORS as exc:
         return governed_read_failure_payload(exc)
     except Exception as exc:
+        if artifacts is not None and (usage := getattr(prepared, "http_budget", None)) is not None:
+            usage.record_delivery_failure(exc, "persisting_job")
+        usage = exc.http_budget if isinstance(exc, InitialAcquisitionRejected) else None
         return _error_result(
             "web_listening_bootstrap_scope",
             code="workflow_bootstrap_failed",
             message=_safe_error_message(exc, fallback="workflow bootstrap failed"),
             exception_type=type(exc).__name__,
+            http_budget_operation_id=(
+                usage.operation_id if usage is not None else getattr(exc, "http_budget_operation_id", None)
+            ),
         )
     finally:
         if prepared is not None:
@@ -344,11 +358,12 @@ def web_listening_run_scope(
     max_pages: int | None = None,
     max_files: int | None = None,
     report_path: str | None = None,
+    http_budget: HttpBudgetSpec | None = None,
 ) -> dict[str, Any]:
     """Run an initialized monitor scope incrementally and return its job envelope."""
 
     from web_listening.blocks.scope_lookup import HistoricalScopeMismatchError
-    from web_listening.blocks.staged_workflow import ArchiveRunDeliveryError
+    from web_listening.blocks.staged_workflow import ArchiveRunDeliveryError, InitialAcquisitionRejected
 
     prepared = None
     artifacts = None
@@ -366,6 +381,7 @@ def web_listening_run_scope(
             max_depth=max_depth,
             max_pages=max_pages,
             max_files=max_files,
+            **({"http_budget": http_budget} if http_budget is not None else {}),
         )
         started = datetime.now(timezone.utc)
         artifacts = staged_run_scope(
@@ -385,6 +401,7 @@ def web_listening_run_scope(
             accepted_at=started,
             started_at=started,
             finished_at=datetime.now(timezone.utc),
+            **({"http_budget": receipt} if (receipt := getattr(artifacts, "http_budget", None)) is not None else {}),
         )
         return _tool_result_from_job(job, tool="web_listening_run_scope")
     except HistoricalScopeMismatchError as exc:
@@ -392,7 +409,7 @@ def web_listening_run_scope(
             "web_listening_run_scope", code="scope.stored_mismatch", message=str(exc),
         )
     except AccessRejectedError as exc:
-        return access_rejection_payload(exc)
+        return access_rejection_payload(exc, include_budget_operation_id=True)
     except GOVERNED_READ_RUNTIME_ERRORS as exc:
         return governed_read_failure_payload(exc)
     except Exception as exc:
@@ -402,11 +419,17 @@ def web_listening_run_scope(
         if artifacts is not None and getattr(artifacts, "archive_backed", False):
             failure = artifacts.delivery_error(scope_path, "persisting_job", exc)
             return failure.to_delivery_payload()
+        if artifacts is not None and (usage := getattr(prepared, "http_budget", None)) is not None:
+            usage.record_delivery_failure(exc, "persisting_job")
+        usage = exc.http_budget if isinstance(exc, InitialAcquisitionRejected) else None
         return _error_result(
             "web_listening_run_scope",
             code="workflow_run_failed",
             message=_safe_error_message(exc, fallback="workflow run failed"),
             exception_type=type(exc).__name__,
+            http_budget_operation_id=(
+                usage.operation_id if usage is not None else getattr(exc, "http_budget_operation_id", None)
+            ),
         )
     finally:
         if prepared is not None:
@@ -497,8 +520,11 @@ def web_listening_export_manifest(
     manifest_json_path: str | None = None,
     acquisition_profile_path: str | None = None,
     capture_attempt_path: str | None = None,
+    http_budget: HttpBudgetSpec | None = None,
 ) -> dict[str, Any]:
     """Export scope manifest artifacts and return the persisted job envelope."""
+
+    from web_listening.blocks.http_budget import http_budget_delivery_stage
 
     try:
         from web_listening.blocks.job_orchestration import persist_job_result
@@ -517,6 +543,7 @@ def web_listening_export_manifest(
             manifest_json_path=manifest_json_path or None,
             acquisition_profile_path=acquisition_profile_path or None,
             capture_attempt_path=capture_attempt_path or None,
+            **({"http_budget": http_budget} if http_budget is not None else {}),
         )
         acquisition_artifacts = {
             **(
@@ -530,28 +557,34 @@ def web_listening_export_manifest(
                 else {}
             ),
         }
-        job = persist_job_result(
-            job_type="scope.manifest",
-            scope_id=plan.scope_id,
-            run_id=artifacts.manifest.run_id,
-            produced_artifacts={
-                "scope_path": str(scope_path),
-                "manifest_json_path": str(artifacts.manifest_json_path),
-                "yaml_path": str(artifacts.yaml_path),
-                "report_path": str(artifacts.report_path),
-                **acquisition_artifacts,
-            },
-            accepted_at=started,
-            started_at=started,
-            finished_at=datetime.now(timezone.utc),
-        )
+        receipt = getattr(artifacts, "http_budget", None)
+        with http_budget_delivery_stage(getattr(artifacts, "_http_budget_operation", None), "persisting_job"):
+            job = persist_job_result(
+                job_type="scope.manifest",
+                scope_id=receipt["scope_id"] if receipt is not None else plan.scope_id,
+                run_id=artifacts.manifest.run_id,
+                produced_artifacts={
+                    "scope_path": str(scope_path),
+                    "manifest_json_path": str(artifacts.manifest_json_path),
+                    "yaml_path": str(artifacts.yaml_path),
+                    "report_path": str(artifacts.report_path),
+                    **acquisition_artifacts,
+                },
+                accepted_at=started,
+                started_at=started,
+                finished_at=datetime.now(timezone.utc),
+                **({"http_budget": receipt} if receipt is not None else {}),
+            )
         return _tool_result_from_job(job, tool="web_listening_export_manifest")
+    except GOVERNED_READ_RUNTIME_ERRORS as exc:
+        return governed_read_failure_payload(exc)
     except Exception as exc:
         return _error_result(
             "web_listening_export_manifest",
             code="workflow_manifest_failed",
             message=_safe_error_message(exc, fallback="workflow manifest failed"),
             exception_type=type(exc).__name__,
+            http_budget_operation_id=getattr(exc, "http_budget_operation_id", None),
         )
 
 
@@ -559,20 +592,16 @@ def web_listening_get_job(job_id: int) -> dict[str, Any]:
     """Return one persisted workflow job in a ToolResult envelope."""
 
     try:
-        from web_listening.blocks.storage import Storage
+        from web_listening.blocks.job_artifacts import load_job_or_raise
 
-        storage = Storage(settings.db_path)
-        try:
-            job = storage.get_job(job_id)
-        finally:
-            storage.close()
-        if job is None:
-            return _error_result(
-                "web_listening_get_job",
-                code="job_not_found",
-                message="job not found",
-            )
+        job = load_job_or_raise(db_path=settings.db_path, job_id=job_id)
         return _tool_result_from_job(job, tool="web_listening_get_job")
+    except LookupError:
+        return _error_result(
+            "web_listening_get_job",
+            code="job_not_found",
+            message="job not found",
+        )
     except Exception as exc:
         return _error_result(
             "web_listening_get_job",
@@ -934,6 +963,7 @@ def _error_result(
     code: str,
     message: str,
     exception_type: str = "",
+    http_budget_operation_id: str | None = None,
 ) -> dict[str, Any]:
     return ToolResult(
         ok=False,
@@ -949,6 +979,10 @@ def _error_result(
             exception_type=exception_type,
         ),
         stop_reason="error",
+        meta=(
+            {"http_budget_operation_id": http_budget_operation_id}
+            if http_budget_operation_id is not None else {}
+        ),
     ).model_dump(mode="json")
 
 
@@ -966,6 +1000,7 @@ def web_listening_fetch_article_content(
     output_dir: str | None = None,
     scope_path: str | None = None,
     prior_attempts: list[dict[str, Any]] | None = None,
+    http_budget: HttpBudgetSpec | None = None,
 ) -> dict[str, Any]:
     """Read an article through reviewed compiled authority and return evidence."""
     from web_listening.blocks.article_content import fetch_article_content
@@ -994,9 +1029,10 @@ def web_listening_fetch_article_content(
             output_dir=output_dir,
             scope_path=scope_path,
             prior_attempts=prior_attempts,
+            **({"http_budget": http_budget} if http_budget is not None else {}),
         ).model_dump(mode="json")
     except AccessRejectedError as exc:
-        return access_rejection_payload(exc)
+        return access_rejection_payload(exc, include_budget_operation_id=True)
     except GOVERNED_READ_RUNTIME_ERRORS as exc:
         return governed_read_failure_payload(exc)
     except (ValueError, TypeError) as exc:
@@ -1005,6 +1041,7 @@ def web_listening_fetch_article_content(
             code="invalid_acquisition_request",
             message="invalid article-content request",
             exception_type=type(exc).__name__,
+            http_budget_operation_id=getattr(exc, "http_budget_operation_id", None),
         )
     except Exception as exc:  # noqa: BLE001 - Return the transport error envelope.
         return _error_result(
@@ -1012,6 +1049,7 @@ def web_listening_fetch_article_content(
             code="article_content_failed",
             message="article-content acquisition failed",
             exception_type=type(exc).__name__,
+            http_budget_operation_id=getattr(exc, "http_budget_operation_id", None),
         )
 
 

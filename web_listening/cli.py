@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NoReturn, Optional, Protocol
@@ -21,6 +22,13 @@ from web_listening.blocks.governed_read import (
     GOVERNED_READ_RUNTIME_ERRORS,
     access_rejection_payload,
     governed_read_failure_payload,
+)
+from web_listening.blocks.http_budget import (
+    HttpBudgetError,
+    HttpBudgetSpec,
+    default_http_budget_path,
+    http_budget_delivery_stage,
+    read_http_budget,
 )
 from web_listening.exploration import parser_error_result, register_exploration_commands
 from web_listening.exploration_batch import register_exploration_batch_commands
@@ -43,6 +51,7 @@ _SITE_SKILL_JSON_SCHEMAS = {
     "preview-execution-plan": ("acquisition-execution-plan-preview.v1", "plan"),
     "bootstrap-scope": ("job_delivery.v1", "scope.bootstrap"),
     "run-scope": ("job_delivery.v1", "scope.run"),
+    "export-manifest": ("job_delivery.v1", "scope.manifest"),
 }
 _HISTORICAL_BASELINE_COMMANDS = {"preview-historical-baseline", "import-historical-baseline"}
 _ACCESS_CONTRACT_COMMAND = "validate-access-contract"
@@ -89,7 +98,7 @@ def _parser_failure(command: str, message: str) -> dict[str, object]:
             "diagnostics": [{"code": "parser.invalid", "field": ".", "url": None, "message": message}],
         }
     schema, payload_key = _SITE_SKILL_JSON_SCHEMAS[command]
-    if command in {"bootstrap-scope", "run-scope"}:
+    if schema == "job_delivery.v1":
         return {
             "contract_version": schema,
             "job": {
@@ -151,7 +160,7 @@ def _parser_failure(command: str, message: str) -> dict[str, object]:
     }
 
 
-def _runtime_failure(command: str) -> dict[str, object]:
+def _runtime_failure(command: str, *, http_budget_operation_id: str | None = None) -> dict[str, object]:
     schema, job_type = _SITE_SKILL_JSON_SCHEMAS[command]
     return {
         "contract_version": schema,
@@ -174,7 +183,13 @@ def _runtime_failure(command: str) -> dict[str, object]:
             "detail": {},
             "is_retryable": False,
         },
-        "artifacts": {"produced": {}, "summary": {}},
+        "artifacts": {
+            "produced": {},
+            "summary": (
+                {"http_budget_operation_id": http_budget_operation_id}
+                if http_budget_operation_id is not None else {}
+            ),
+        },
         "artifact_contract": {
             "contract_version": "artifact_contract.v1",
             "primary_key": "",
@@ -253,7 +268,7 @@ class _SiteSkillJsonGroup(TyperGroup):
                 raise SystemExit(2) from None
             return 2
         except AccessRejectedError as exc:
-            _stable_json(access_rejection_payload(exc))
+            _stable_json(access_rejection_payload(exc, include_budget_operation_id=True))
             if standalone_mode:
                 raise SystemExit(1) from None
             return 1
@@ -262,10 +277,13 @@ class _SiteSkillJsonGroup(TyperGroup):
             if standalone_mode:
                 raise SystemExit(1) from None
             return 1
-        except Exception:
-            if command not in {"bootstrap-scope", "run-scope"}:
+        except Exception as exc:
+            operation_id = getattr(exc, "http_budget_operation_id", None)
+            if command not in {"bootstrap-scope", "run-scope"} and (
+                command != "export-manifest" or operation_id is None
+            ):
                 raise
-            _stable_json(_runtime_failure(command))
+            _stable_json(_runtime_failure(command, http_budget_operation_id=operation_id))
             if standalone_mode:
                 raise SystemExit(1) from None
             return 1
@@ -331,14 +349,32 @@ def _emit_job(
         _print_job_result(human_text=human_text)
 
 
+def _http_budget_options(budget_id: str | None, limit: int | None) -> dict:
+    if budget_id is None and limit is None:
+        return {}
+    if not budget_id or limit is None:
+        raise HttpBudgetError("supply --http-budget-id and --http-budget-limit together")
+    try:
+        return {"http_budget": HttpBudgetSpec(budget_id=budget_id, limit=limit)}
+    except ValueError as exc:
+        raise HttpBudgetError("invalid shared HTTP allowance ID or limit") from exc
+
+
+def _http_budget_delivery(artifacts) -> dict:
+    receipt = getattr(artifacts, "http_budget", None)
+    return {"http_budget": receipt} if receipt is not None else {}
+
+
 def _reject_historical_scope(exc: ValueError, *, job_type: str, json_output: bool) -> NoReturn:
     from web_listening.models import Job
 
     message = str(exc)
     if json_output:
+        operation_id = getattr(exc, "http_budget_operation_id", None)
         job = Job(
             job_type=job_type, status="failed", stage="validating_scope",
             stage_message=message, error=message, error_code="scope.stored_mismatch",
+            artifact_summary={"http_budget_operation_id": operation_id} if operation_id is not None else {},
         )
         _stable_json(job.to_delivery_payload())
     else:
@@ -355,8 +391,8 @@ def validate_access_contract_command(
         dir_okay=False,
         readable=True,
         help=(
-            "Local access-policy.v1, access-decision.v1, or "
-            "access-rejection-error.v1 JSON artifact."
+            "Local access-policy.v1, access-decision.v1, access-rejection-error.v1, "
+            "or budgeted-access-rejection.v1 JSON artifact."
         ),
     ),
     json_output: bool = typer.Option(
@@ -1226,10 +1262,21 @@ def fetch_article_content_command(
     inline_content_limit: int = typer.Option(
         2_000, "--inline-content-limit", help="Maximum inline UTF-8 bytes."
     ),
+    http_budget_id: Optional[str] = typer.Option(
+        None, "--http-budget-id", rich_help_panel="HTTP allowance", help="Shared HTTP allowance ID."
+    ),
+    http_budget_limit: Optional[int] = typer.Option(
+        None, "--http-budget-limit", min=0, rich_help_panel="HTTP allowance", help="Fixed shared HTTP maximum."
+    ),
 ):
     """Fetch article content and emit its JSON evidence envelope."""
     from web_listening.mcp.tools import web_listening_fetch_article_content
 
+    try:
+        budget_options = _http_budget_options(http_budget_id, http_budget_limit)
+    except HttpBudgetError as error:
+        _stable_json(governed_read_failure_payload(error))
+        raise typer.Exit(code=2) from None
     payload = web_listening_fetch_article_content(
         url,
         profile_path=profile_path or None,
@@ -1238,6 +1285,7 @@ def fetch_article_content_command(
         output_dir=output_dir or None,
         inline_content_limit=inline_content_limit,
         scope_path=scope_path or None,
+        **budget_options,
     )
     typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
     if not (payload.get("ok") or payload.get("has_data")):
@@ -1675,27 +1723,41 @@ def bootstrap_scope(
         readable=True,
         help="Explicit Site Skill registry root.",
     ),
+    http_budget_id: Optional[str] = typer.Option(
+        None, "--http-budget-id", rich_help_panel="HTTP allowance", help="Shared HTTP allowance ID, such as source/date."
+    ),
+    http_budget_limit: Optional[int] = typer.Option(
+        None, "--http-budget-limit", min=0, rich_help_panel="HTTP allowance",
+        help="Fixed total for the shared ID, including robots, redirects, retries and downloads.",
+    ),
     json_output: bool = typer.Option(
         False, "--json", help="Emit machine-readable JSON delivery payload."
     ),
 ):
     """Bootstrap a stored monitor scope into the tracking database."""
     from web_listening.blocks.job_orchestration import persist_job_result
-    from web_listening.blocks.staged_workflow import (
-        bootstrap_scope as staged_bootstrap_scope,
-    )
-    from web_listening.blocks.staged_workflow import prepare_scope_execution
+    from web_listening.blocks.staged_workflow import InitialAcquisitionRejected, prepare_scope_execution
+    from web_listening.blocks.staged_workflow import bootstrap_scope as staged_bootstrap_scope
 
     started = datetime.now(timezone.utc)
-    prepared = prepare_scope_execution(
-        operation="bootstrap",
-        scope_path=scope_path,
-        acquisition_profile_path=acquisition_profile_path,
-        max_depth=max_depth,
-        max_pages=max_pages,
-        max_files=max_files,
-        site_skill_root=site_skill_root,
-    )
+    try:
+        prepared = prepare_scope_execution(
+            operation="bootstrap",
+            scope_path=scope_path,
+            acquisition_profile_path=acquisition_profile_path,
+            max_depth=max_depth,
+            max_pages=max_pages,
+            max_files=max_files,
+            site_skill_root=site_skill_root,
+            **_http_budget_options(http_budget_id, http_budget_limit),
+        )
+    except InitialAcquisitionRejected as exc:
+        if not json_output or exc.http_budget is None:
+            raise
+        _stable_json(_runtime_failure(
+            "bootstrap-scope", http_budget_operation_id=exc.http_budget.operation_id,
+        ))
+        raise typer.Exit(code=1) from None
     artifacts = staged_bootstrap_scope(
         download_files=download_files,
         refresh_existing=refresh_existing,
@@ -1706,25 +1768,31 @@ def bootstrap_scope(
     )
     plan = artifacts.plan
     if any(result.status == "failed" for result in artifacts.results):
-        raise RuntimeError("bootstrap scope execution failed")
+        error = RuntimeError("bootstrap scope execution failed")
+        if (receipt := getattr(artifacts, "http_budget", None)) is not None:
+            error.http_budget_operation_id = receipt["operation_id"]
+        raise error
     first = artifacts.results[0] if artifacts.results else None
-    job = persist_job_result(
-        job_type="scope.bootstrap",
-        scope_id=first.scope_id if first else plan.scope_id,
-        run_id=first.run_id if first else None,
-        produced_artifacts={
-            "scope_path": str(scope_path),
-            "report_path": str(artifacts.report_path),
-            **(
-                {"summary_path": str(artifacts.summary_path)}
-                if artifacts.summary_path
-                else {}
-            ),
-        },
-        accepted_at=started,
-        started_at=started,
-        finished_at=datetime.now(timezone.utc),
-    )
+    receipt = getattr(artifacts, "http_budget", None)
+    with http_budget_delivery_stage(getattr(prepared, "http_budget", None), "persisting_job"):
+        job = persist_job_result(
+            job_type="scope.bootstrap",
+            scope_id=receipt["scope_id"] if receipt is not None else (first.scope_id if first else plan.scope_id),
+            run_id=receipt["run_id"] if receipt is not None else (first.run_id if first else None),
+            produced_artifacts={
+                "scope_path": str(scope_path),
+                "report_path": str(artifacts.report_path),
+                **(
+                    {"summary_path": str(artifacts.summary_path)}
+                    if artifacts.summary_path
+                    else {}
+                ),
+            },
+            accepted_at=started,
+            started_at=started,
+            finished_at=datetime.now(timezone.utc),
+            **_http_budget_delivery(artifacts),
+        )
     extra_summary = (
         f"\nSummary: {artifacts.summary_path}" if artifacts.summary_path else ""
     )
@@ -1781,6 +1849,13 @@ def run_scope(
         readable=True,
         help="Explicit Site Skill registry root.",
     ),
+    http_budget_id: Optional[str] = typer.Option(
+        None, "--http-budget-id", rich_help_panel="HTTP allowance", help="Shared HTTP allowance ID, such as source/date."
+    ),
+    http_budget_limit: Optional[int] = typer.Option(
+        None, "--http-budget-limit", min=0, rich_help_panel="HTTP allowance",
+        help="Fixed total for the shared ID, including robots, redirects, retries and downloads.",
+    ),
     json_output: bool = typer.Option(
         False, "--json", help="Emit machine-readable JSON delivery payload."
     ),
@@ -1810,29 +1885,33 @@ def run_scope(
             max_pages=max_pages,
             max_files=max_files,
             site_skill_root=site_skill_root,
+            **_http_budget_options(http_budget_id, http_budget_limit),
         )
     except HistoricalScopeMismatchError as exc:
         _reject_historical_scope(exc, job_type="scope.run", json_output=json_output)
     except InitialAcquisitionRejected as exc:
-        acquisition_result = acquisition_batch_result_from_initial_rejection(
-            site_key=exc.plan.site_key,
-            requested_url=exc.plan.seed_url,
-            outcome=exc.outcome,
-        )
-        job = persist_job_result(
-            job_type="scope.run",
-            scope_id=exc.plan.scope_id,
-            produced_artifacts={},
-            accepted_at=started,
-            started_at=started,
-            finished_at=datetime.now(timezone.utc),
-            status="failed",
-            error="initial acquisition did not succeed",
-            error_code="acquisition.not_full_success",
-            error_detail={"counts": acquisition_result["counts"]},
-            acquisition_result=acquisition_result,
-            acquisition_result_v2=aggregate_batch_result_v2(acquisition_result),
-        )
+        with exc.http_budget.activate() if exc.http_budget is not None else nullcontext():
+            acquisition_result = acquisition_batch_result_from_initial_rejection(
+                site_key=exc.plan.site_key,
+                requested_url=exc.plan.seed_url,
+                outcome=exc.outcome,
+            )
+            receipt = exc.http_budget.receipt() if exc.http_budget is not None else None
+            job = persist_job_result(
+                job_type="scope.run",
+                scope_id=receipt["scope_id"] if receipt is not None else exc.plan.scope_id,
+                produced_artifacts={},
+                accepted_at=started,
+                started_at=started,
+                finished_at=datetime.now(timezone.utc),
+                status="failed",
+                error="initial acquisition did not succeed",
+                error_code="acquisition.not_full_success",
+                error_detail={"counts": acquisition_result["counts"]},
+                acquisition_result=acquisition_result,
+                acquisition_result_v2=aggregate_batch_result_v2(acquisition_result),
+                **({"http_budget": receipt} if receipt is not None else {}),
+            )
         _emit_job(
             job,
             json_output=json_output,
@@ -1840,7 +1919,7 @@ def run_scope(
                 f"Run scope failed initial acquisition\n"
                 f"Job ID: {job.job_id}\n"
                 f"Scope: {scope_path}\n"
-                f"status=failed scope_id={exc.plan.scope_id}"
+                f"status=failed scope_id={job.scope_id}"
             ),
         )
         raise typer.Exit(code=1) from None
@@ -1871,6 +1950,7 @@ def run_scope(
             error_detail={} if full_success else {"counts": acquisition_result["counts"]},
             acquisition_result=acquisition_result,
             acquisition_result_v2=aggregate_batch_result_v2(acquisition_result),
+            **_http_budget_delivery(artifacts),
         )
     except HistoricalScopeMismatchError as exc:
         _reject_historical_scope(exc, job_type="scope.run", json_output=json_output)
@@ -1880,6 +1960,8 @@ def run_scope(
         elif artifacts is not None and getattr(artifacts, "archive_backed", False):
             failure = artifacts.delivery_error(scope_path, "persisting_job", exc)
         else:
+            if artifacts is not None and (usage := getattr(prepared, "http_budget", None)) is not None:
+                usage.record_delivery_failure(exc, "persisting_job")
             raise
         _emit_job(failure, json_output=json_output, human_text=str(failure))
         raise typer.Exit(code=1) from None
@@ -2051,6 +2133,13 @@ def export_manifest(
         "--capture-attempt-path",
         help="Optional capture attempt or probe evidence path.",
     ),
+    http_budget_id: Optional[str] = typer.Option(
+        None, "--http-budget-id", rich_help_panel="HTTP allowance", help="Shared HTTP allowance ID, such as source/date."
+    ),
+    http_budget_limit: Optional[int] = typer.Option(
+        None, "--http-budget-limit", min=0, rich_help_panel="HTTP allowance",
+        help="Fixed total for the shared ID, including robots, redirects, retries and downloads.",
+    ),
     json_output: bool = typer.Option(
         False, "--json", help="Emit machine-readable JSON delivery payload."
     ),
@@ -2074,6 +2163,7 @@ def export_manifest(
             manifest_json_path=manifest_json_path or None,
             acquisition_profile_path=acquisition_profile_path or None,
             capture_attempt_path=capture_attempt_path or None,
+            **_http_budget_options(http_budget_id, http_budget_limit),
         )
     except HistoricalScopeMismatchError as exc:
         _reject_historical_scope(exc, job_type="scope.manifest", json_output=json_output)
@@ -2089,21 +2179,24 @@ def export_manifest(
             else {}
         ),
     }
-    job = persist_job_result(
-        job_type="scope.manifest",
-        scope_id=plan.scope_id,
-        run_id=artifacts.manifest.run_id,
-        produced_artifacts={
-            "scope_path": str(scope_path),
-            "manifest_json_path": str(artifacts.manifest_json_path),
-            "yaml_path": str(artifacts.yaml_path),
-            "report_path": str(artifacts.report_path),
-            **acquisition_artifacts,
-        },
-        accepted_at=started,
-        started_at=started,
-        finished_at=datetime.now(timezone.utc),
-    )
+    receipt = getattr(artifacts, "http_budget", None)
+    with http_budget_delivery_stage(getattr(artifacts, "_http_budget_operation", None), "persisting_job"):
+        job = persist_job_result(
+            job_type="scope.manifest",
+            scope_id=receipt["scope_id"] if receipt is not None else plan.scope_id,
+            run_id=artifacts.manifest.run_id,
+            produced_artifacts={
+                "scope_path": str(scope_path),
+                "manifest_json_path": str(artifacts.manifest_json_path),
+                "yaml_path": str(artifacts.yaml_path),
+                "report_path": str(artifacts.report_path),
+                **acquisition_artifacts,
+            },
+            accepted_at=started,
+            started_at=started,
+            finished_at=datetime.now(timezone.utc),
+            **({"http_budget": receipt} if receipt is not None else {}),
+        )
     _emit_job(
         job,
         json_output=json_output,
@@ -2115,6 +2208,34 @@ def export_manifest(
             f"Report: {artifacts.report_path}"
         ),
     )
+
+
+@app.command("http-budget-status")
+def http_budget_status(
+    budget_id: str = typer.Option(..., "--http-budget-id", help="Shared HTTP allowance ID."),
+    operation_id: Optional[str] = typer.Option(
+        None, "--operation-id", help="Limit the output to one operation's receipt."
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit the list of receipts as JSON."),
+):
+    """Read persisted balances and request evidence without acquiring content."""
+    try:
+        receipts = read_http_budget(default_http_budget_path(), budget_id, operation_id=operation_id)
+    except HttpBudgetError as error:
+        if json_output:
+            _stable_json(governed_read_failure_payload(error))
+        else:
+            typer.echo(str(error), err=True)
+        raise typer.Exit(code=1) from None
+    if json_output:
+        _stable_json(receipts)
+    else:
+        for receipt in receipts:
+            typer.echo(
+                f'{receipt["operation_id"]} {receipt["operation"]}: '
+                f'{receipt["used_this_operation"]} used, {receipt["remaining"]} remaining '
+                f'({receipt["stop_reason"] or "unfinished"})'
+            )
 
 
 @app.command("list-jobs")
@@ -2168,14 +2289,13 @@ def get_job(
     ),
 ):
     """Show one persisted staged-workflow job and its artifact contract."""
-    storage = _get_storage()
-    try:
-        job = storage.get_job(job_id)
-    finally:
-        storage.close()
+    from web_listening.blocks.job_artifacts import load_job_or_raise
+    from web_listening.config import settings
 
-    if job is None:
-        raise typer.BadParameter(f"Job {job_id} not found")
+    try:
+        job = load_job_or_raise(db_path=settings.db_path, job_id=job_id)
+    except LookupError:
+        raise typer.BadParameter(f"Job {job_id} not found") from None
 
     if json_output:
         typer.echo(json.dumps(job.to_delivery_payload(), ensure_ascii=False, indent=2))

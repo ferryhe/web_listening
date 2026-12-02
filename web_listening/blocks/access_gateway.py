@@ -11,6 +11,17 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urljoin
 
+from web_listening.blocks.http_budget import (
+    HttpBudgetError,
+    HttpBudgetExhausted,
+    HttpSendReservation,
+    check_http_budget,
+    current_http_budget,
+    http_send,
+    note_direct_access_stop,
+    record_http_cache_hit,
+    reserve_http_send,
+)
 from web_listening.blocks.site_diagnostic import (
     BodyFailure,
     DiagnosticTransport,
@@ -459,14 +470,18 @@ class AccessGateway:
             Callable[[str, AccessDecision], Callable[[], None] | None] | None
         ) = None,
         timeout_seconds: float | None = None,
+        _redirect_hops: tuple[RedirectHop, ...] = (),
     ) -> AccessGatewayResult[T]:
         """Authorize and perform one manually redirected content request chain."""
         dispatch = self.__runtime_dispatch
         with self.__runtime_lock:
             dispatch.validate_runtime(self)
             current_url, current_origin = dispatch.normalize_and_gate(self, url)
-        redirect_hops: list[RedirectHop] = []
+        redirect_hops = list(_redirect_hops)
         causal_floor: datetime | None = None
+        if redirect_hops:
+            current_url, current_origin = dispatch.restore_redirects(self, current_url, redirect_hops)
+            causal_floor = redirect_hops[-1].observed_at
 
         while True:
             dispatch.validate_runtime(self)
@@ -474,8 +489,12 @@ class AccessGateway:
                 policy = dispatch.policy_for(
                     self,
                     current_origin,
+                    redirect_hop=len(redirect_hops),
                     timeout_seconds=timeout_seconds,
                 )
+            except HttpBudgetExhausted as exc:
+                exc.redirect_hops = tuple(redirect_hops)
+                raise
             except AccessGatewayError as exc:
                 exc.with_context(
                     current_url=current_url,
@@ -494,8 +513,14 @@ class AccessGateway:
                     request_slot_reservation=None,
                     origin_reservation=None,
                 )
+                note_direct_access_stop(decision.reason_code)
                 return AccessGatewayResult(decision=decision, response=None, value=None)
 
+            try:
+                reservation = reserve_http_send(current_url, len(redirect_hops))
+            except HttpBudgetExhausted as exc:
+                exc.redirect_hops = tuple(redirect_hops)
+                raise
             try:
                 authorization = dispatch.authorize_request(
                     self,
@@ -504,12 +529,15 @@ class AccessGateway:
                     redirect_hops=redirect_hops,
                     causal_floor=causal_floor,
                 )
-            except AccessGatewayError as exc:
-                exc.with_context(
-                    current_url=current_url,
-                    final_url=current_url,
-                    redirect_hops=tuple(redirect_hops),
-                )
+            except BaseException as exc:
+                if reservation is not None:
+                    reservation.finish(exc)
+                if isinstance(exc, AccessGatewayError):
+                    exc.with_context(
+                        current_url=current_url,
+                        final_url=current_url,
+                        redirect_hops=tuple(redirect_hops),
+                    )
                 raise
             release_target_send: Callable[[], None] | None = None
             primary_error: BaseException | None = None
@@ -540,6 +568,8 @@ class AccessGateway:
                         user_agent=config.identity.user_agent,
                         identity_sha256=config.identity.identity_sha256,
                         progress=progress,
+                        redirect_hop=len(redirect_hops),
+                        reservation=reservation,
                         transport_request=transport_request,
                         safe_request=dispatch.safe_pinned_request,
                         safe_addresses=dispatch.safe_pinned_addresses,
@@ -552,7 +582,7 @@ class AccessGateway:
                         raise
                 except asyncio.CancelledError:
                     raise
-                except AccessGatewayError:
+                except (AccessGatewayError, HttpBudgetError):
                     raise
                 except TransportFailure as exc:
                     raise AccessGatewayTransportError(
@@ -680,6 +710,7 @@ class AccessGateway:
                     )
                 finally:
                     dispatch.close_response(raw)
+                note_direct_access_stop(None)
                 return AccessGatewayResult(
                     decision=authorization.decision,
                     response=metadata,
@@ -689,8 +720,12 @@ class AccessGateway:
                 primary_error = exc
                 raise
             finally:
-                if release_target_send is not None:
-                    dispatch.release_target_send(release_target_send, primary_error)
+                try:
+                    if release_target_send is not None:
+                        dispatch.release_target_send(release_target_send, primary_error)
+                finally:
+                    if reservation is not None:
+                        reservation.finish(primary_error)
 
     def _cache_key(self, origin: NormalizedOrigin) -> str:
         helper = (
@@ -728,6 +763,7 @@ class AccessGateway:
         self,
         origin: NormalizedOrigin,
         *,
+        redirect_hop: int = 0,
         timeout_seconds: float | None = None,
     ) -> AccessPolicy:
         dispatch = self.__runtime_dispatch
@@ -737,6 +773,9 @@ class AccessGateway:
                 now = self._clock()
                 cached = self._policy_cache.get(key)
                 if cached is not None and cached.observed_at <= now < cached.expires_at:
+                    record_http_cache_hit(
+                        origin.as_url_origin() + "/robots.txt", redirect_hop, robots=True,
+                    )
                     return cached
                 self._policy_cache.pop(key, None)
                 if key in self._inflight_policy_keys:
@@ -750,6 +789,7 @@ class AccessGateway:
             policy = dispatch.fetch_policy(
                 self,
                 origin,
+                redirect_hop=redirect_hop,
                 timeout_seconds=timeout_seconds,
             )
         except BaseException:
@@ -768,10 +808,12 @@ class AccessGateway:
         self,
         origin: NormalizedOrigin,
         *,
+        redirect_hop: int = 0,
         timeout_seconds: float | None = None,
     ) -> AccessPolicy:
         dispatch = self.__runtime_dispatch
         robots_url = origin.as_url_origin() + "/robots.txt"
+        check_http_budget(robots_url, redirect_hop, robots=True)
         with self.__runtime_lock:
             dispatch.validate_runtime(self)
             transport = self.__transport
@@ -795,6 +837,8 @@ class AccessGateway:
                 user_agent=config.identity.user_agent,
                 identity_sha256=config.identity.identity_sha256,
                 progress=None,
+                redirect_hop=redirect_hop,
+                robots=True,
                 transport_request=transport_request,
                 safe_request=dispatch.safe_pinned_request,
                 safe_addresses=dispatch.safe_pinned_addresses,
@@ -1251,6 +1295,68 @@ _FROZEN_SAFE_PINNED_SEAL_RUNTIME = SafePinnedTransport._seal_runtime
 _FROZEN_SAFE_PINNED_VALIDATE_RUNTIME = SafePinnedTransport._validate_runtime
 
 
+def _restore_redirects(
+    gateway: AccessGateway, initial_url: str, hops: list[RedirectHop],
+) -> tuple[str, NormalizedOrigin]:
+    dispatch = gateway._runtime_dispatch
+    config = gateway.config
+    last = hops[-1]
+    if (
+        hops[0].source_url != initial_url
+        or len(hops) > config.max_redirect_hops
+        or last.hop_ordinal != len(hops)
+    ):
+        raise AccessGatewayPolicyError("saved redirect chain does not match its request")
+    latest: dict[NormalizedOrigin, RedirectHop] = {}
+    for hop in hops:
+        proof = hop.access_proof
+        reservation = proof.origin_reservation
+        if (
+            hop.source_origin not in config.allowed_origins
+            or hop.target_origin not in config.allowed_origins
+            or proof.policy.identity != config.identity
+            or proof.policy.diagnostic_artifact_sha256 != config.diagnostic_artifact_sha256
+            or reservation.budget_limit != config.budget_limit
+            or timedelta(seconds=reservation.budget_window_seconds) != config.budget_window
+            or timedelta(milliseconds=reservation.pacing_interval_ms) != config.pacing_interval
+        ):
+            raise AccessGatewayPolicyError("saved redirect authority no longer matches")
+        latest[hop.source_origin] = hop
+    proof = last.access_proof
+    try:
+        dispatch.build_access_decision(
+            policy=proof.policy,
+            canonical_url=last.source_url,
+            decision_time=proof.decision_time,
+            redirect_hops=hops[:-1],
+            request_slot_reservation=proof.request_slot_reservation,
+            origin_reservation=proof.origin_reservation,
+        )
+    except ValueError as exc:
+        raise AccessGatewayPolicyError("saved redirect proof is invalid") from exc
+
+    for origin, hop in latest.items():
+        reservation = hop.access_proof.origin_reservation
+        state = gateway._origin_states[origin]
+        start = reservation.budget_window_started_at
+        with state.lock:
+            current = state.budget_window_started_at
+            if current is not None and current != start and abs(current - start) < config.budget_window:
+                raise AccessGatewayBudgetError("saved redirect overlaps a different origin budget window")
+            if current is None or current < start:
+                state.budget_window_started_at = start
+                state.budget_used = reservation.budget_slot_ordinal
+            elif current == start:
+                state.budget_used = max(state.budget_used, reservation.budget_slot_ordinal)
+            state.last_request_started_at = max(
+                state.last_request_started_at or hop.request_started_at, hop.request_started_at,
+            )
+            state.last_request_reserved_for = max(
+                state.last_request_reserved_for or reservation.not_before, reservation.not_before,
+            )
+    return dispatch.normalize_and_gate(gateway, last.canonical_target_url)
+
+
 def _request_transport(
     transport: DiagnosticTransport,
     url: str,
@@ -1261,6 +1367,9 @@ def _request_transport(
     transport_request: Callable[..., RawHttpResponse],
     safe_request: Callable[..., RawHttpResponse],
     safe_addresses: Callable[..., list[str]],
+    redirect_hop: int,
+    robots: bool = False,
+    reservation: HttpSendReservation | None = None,
     timeout_seconds: float | None = None,
 ) -> RawHttpResponse:
     if type(transport) is SafePinnedTransport:
@@ -1273,6 +1382,11 @@ def _request_transport(
             raise AccessGatewayTransportError(
                 "transport_integrity", "pinned transport callable changed"
             )
+        def authorize_send(before_send: Callable[[], None]):
+            if reservation is not None:
+                return reservation.send(before_send)
+            return http_send(url, redirect_hop, robots=robots, before_send=before_send)
+
         return safe_request(
             transport,
             url,
@@ -1280,6 +1394,7 @@ def _request_transport(
             identity_sha256=identity_sha256,
             progress=progress,
             timeout_seconds=timeout_seconds,
+            send_authorization=authorize_send if current_http_budget() is not None else None,
         )
     if progress is not None:
         kwargs = {"progress": progress}
@@ -1287,13 +1402,25 @@ def _request_transport(
         kwargs = {}
     if timeout_seconds is not None:
         kwargs["timeout_seconds"] = timeout_seconds
-    return transport_request(
-        transport,
-        url,
-        user_agent=user_agent,
-        identity_sha256=identity_sha256,
-        **kwargs,
-    )
+    raw = None
+    send = reservation.send() if reservation is not None else http_send(url, redirect_hop, robots=robots)
+    try:
+        with send:
+            raw = transport_request(
+                transport,
+                url,
+                user_agent=user_agent,
+                identity_sha256=identity_sha256,
+                **kwargs,
+            )
+    except BaseException as error:
+        if raw is not None:
+            try:
+                _close_response(raw)
+            except BaseException:
+                error.add_note("response cleanup failed after the HTTP allowance update")
+        raise
+    return raw
 
 
 _FROZEN_REQUEST_TRANSPORT = _request_transport
@@ -1392,6 +1519,7 @@ def _gateway_runtime_snapshot(gateway: AccessGateway) -> tuple[object, ...]:
         id(runtime_dispatch.target_send_progress),
         id(runtime_dispatch.release_target_send),
         id(_request_transport),
+        id(_restore_redirects),
         id(_gateway_runtime_snapshot),
         id(_target_send_progress),
         id(_release_target_send),
@@ -1469,6 +1597,7 @@ class _GatewayRuntimeDispatch:
     seal_runtime: Callable[..., object]
     validate_runtime: Callable[..., object]
     request_transport: Callable[..., RawHttpResponse]
+    restore_redirects: Callable[..., tuple[str, NormalizedOrigin]]
     runtime_snapshot: Callable[[AccessGateway], tuple[object, ...]]
     target_send_progress: Callable[..., Callable[[], None] | None]
     release_target_send: Callable[[Callable[[], None], BaseException | None], None]
@@ -1507,6 +1636,7 @@ _GATEWAY_RUNTIME_DISPATCH = _GatewayRuntimeDispatch(
     seal_runtime=AccessGateway._seal_runtime,
     validate_runtime=AccessGateway._validate_runtime,
     request_transport=_request_transport,
+    restore_redirects=_restore_redirects,
     runtime_snapshot=_gateway_runtime_snapshot,
     target_send_progress=_target_send_progress,
     release_target_send=_release_target_send,

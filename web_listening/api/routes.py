@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone, timedelta
+from functools import partial
 import json
 import os
 from pathlib import Path
 import stat
-from typing import Any, Iterator, List, Optional, TextIO
+from typing import Annotated, Any, Iterator, List, Optional, TextIO
 from urllib.parse import urlparse
 
 from web_listening.blocks.governed_read import (
@@ -16,7 +17,7 @@ from web_listening.blocks.governed_read import (
     governed_read_failure_payload,
 )
 
-from fastapi import APIRouter, HTTPException, BackgroundTasks, Request
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import (
     BaseModel,
@@ -35,6 +36,16 @@ from web_listening.blocks.acquisition_tools import (
     build_default_acquisition_profile_payload,
     probe_acquisition_url,
 )
+from web_listening.blocks.http_budget import (
+    HttpBudgetError,
+    HttpBudgetExhausted,
+    HttpBudgetLimitConflict,
+    HttpBudgetReceipt,
+    HttpBudgetSpec,
+    default_http_budget_path,
+    http_budget_delivery_stage,
+    read_http_budget,
+)
 from web_listening.blocks.job_orchestration import execute_job, persist_job_result
 from web_listening.blocks.monitor_task import (
     build_default_task_path,
@@ -47,8 +58,10 @@ from web_listening.blocks.job_artifacts import (
     load_job_or_raise,
     load_latest_scope_manifest_artifact_or_create,
     load_latest_scope_report_artifact_or_raise,
+    persist_manifest_job_stop,
 )
 from web_listening.blocks.scope_lookup import (
+    ScopeNotFoundError,
     load_site_context_or_none,
     require_site_or_raise,
     resolve_scope_path_or_raise,
@@ -169,11 +182,11 @@ def get_storage() -> Storage:
     return Storage(settings.db_path)
 
 
-def _resolve_scope_path(scope_id: int) -> Path:
+def _resolve_scope_path(scope_id: int, *, exact_identity: bool = False) -> Path:
     storage = get_storage()
     try:
         return resolve_scope_path_or_raise(
-            storage, scope_id, data_dir=settings.data_dir
+            storage, scope_id, data_dir=settings.data_dir, exact_identity=exact_identity,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -190,6 +203,7 @@ def _prepare_scope_execution_authority(
     max_depth: int | None = None,
     max_pages: int | None = None,
     max_files: int | None = None,
+    http_budget: HttpBudgetSpec | None = None,
 ):
     """Seal and admit complete execution authority before job mutation."""
     from web_listening.blocks.staged_workflow import prepare_scope_execution
@@ -206,6 +220,7 @@ def _prepare_scope_execution_authority(
             max_pages=max_pages,
             max_files=max_files,
             expected_scope_id=scope_id,
+            **({"http_budget": http_budget} if http_budget is not None else {}),
         )
     except (FileNotFoundError, LookupError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -343,6 +358,7 @@ class CreateMonitorTaskRequest(BaseModel):
 class BootstrapScopeRequest(BaseModel):
     scope_path: StrictStr
     acquisition_profile_path: StrictStr
+    http_budget: HttpBudgetSpec | None = None
     download_files: bool = False
     refresh_existing: bool = False
     max_depth: Optional[int] = None
@@ -356,6 +372,7 @@ class BootstrapScopeRequest(BaseModel):
 class RunScopeRequest(BaseModel):
     scope_path: StrictStr
     acquisition_profile_path: StrictStr
+    http_budget: HttpBudgetSpec | None = None
     download_files: bool = False
     max_depth: Optional[int] = None
     max_pages: Optional[int] = None
@@ -442,6 +459,7 @@ def _serialize_report_payload(report: object) -> Optional[dict[str, object]]:
 
 
 class ArticleContentFetchRequest(BaseModel):
+    http_budget: HttpBudgetSpec | None = None
     scope_path: str | None = None
     prior_attempts: list[dict[str, Any]] | None = None
     url: str
@@ -460,7 +478,9 @@ class ArticleContentFetchRequest(BaseModel):
 def fetch_article_content_endpoint(body: ArticleContentFetchRequest):
     from web_listening.mcp.tools import web_listening_fetch_article_content
 
-    payload = body.model_dump()
+    payload = body.model_dump(exclude={"http_budget"})
+    if body.http_budget is not None:
+        payload["http_budget"] = body.http_budget
     if body.profile_path:
         payload["profile_path"] = str(_safe_input_path(body.profile_path))
     if body.scope_path:
@@ -802,15 +822,33 @@ def register_job_webhook(body: JobWebhookRegistrationRequest):
     )
 
 
+@router.get("/http-budget-status", response_model=list[HttpBudgetReceipt])
+def get_http_budget_status(budget_id: str, operation_id: str | None = None):
+    """Read persisted allowance use without starting an operation."""
+    try:
+        return read_http_budget(default_http_budget_path(), budget_id, operation_id=operation_id)
+    except HttpBudgetError as exc:
+        return JSONResponse(status_code=502, content=governed_read_failure_payload(exc))
+
+
+def _http_budget_error_headers(error: BaseException, *, prepared=None) -> dict[str, str] | None:
+    operation_id = getattr(error, "http_budget_operation_id", None)
+    if operation_id is None and (usage := getattr(prepared, "http_budget", None)) is not None:
+        operation_id = usage.operation_id
+    return {"X-HTTP-Budget-Operation-ID": operation_id} if operation_id is not None else None
+
+
 @router.post(
     "/monitor-scopes/{scope_id}/bootstrap", response_model=Job, status_code=201
 )
 def bootstrap_monitor_scope(scope_id: int, body: BootstrapScopeRequest):
     from web_listening.blocks.staged_workflow import (
+        InitialAcquisitionRejected,
         bootstrap_scope as staged_bootstrap_scope,
     )
 
     prepared = None
+    artifacts = None
     try:
         prepared = _prepare_scope_execution_authority(
             scope_id,
@@ -820,9 +858,11 @@ def bootstrap_monitor_scope(scope_id: int, body: BootstrapScopeRequest):
             max_depth=body.max_depth,
             max_pages=body.max_pages,
             max_files=body.max_files,
+            **({"http_budget": body.http_budget} if body.http_budget is not None else {}),
         )
 
         def _runner(progress):
+            nonlocal artifacts
             progress.update(
                 stage="loading_scope",
                 stage_message="Using sealed scope authority for bootstrap.",
@@ -848,6 +888,7 @@ def bootstrap_monitor_scope(scope_id: int, body: BootstrapScopeRequest):
                 progress=90,
             )
             first = artifacts.results[0] if artifacts.results else None
+            receipt = getattr(artifacts, "http_budget", None)
             produced_artifacts = {
                 "scope_path": str(prepared.scope_path),
                 "report_path": str(artifacts.report_path),
@@ -858,32 +899,48 @@ def bootstrap_monitor_scope(scope_id: int, body: BootstrapScopeRequest):
                 ),
             }
             return {
-                "scope_id": first.scope_id if first else scope_id,
-                "run_id": first.run_id if first else None,
+                "http_budget": receipt,
+                "scope_id": receipt["scope_id"] if receipt is not None else (first.scope_id if first else scope_id),
+                "run_id": receipt["run_id"] if receipt is not None else (first.run_id if first else None),
                 "produced_artifacts": produced_artifacts,
             }
 
+        usage = getattr(prepared, "http_budget", None)
         return execute_job(
             job_type="scope.bootstrap",
             scope_id=scope_id,
             runner=_runner,
             defer_persistence=True,
+            **({"http_budget_operation": usage} if usage is not None else {}),
         )
     except AccessRejectedError as exc:
         status_code = 403 if exc.envelope.outcome == "reject" else 502
         return JSONResponse(
             status_code=status_code,
             content=access_rejection_payload(exc),
+            headers=(
+                {"X-HTTP-Budget-Operation-ID": exc.http_budget_operation_id}
+                if exc.http_budget_operation_id is not None else None
+            ),
         )
     except GOVERNED_READ_RUNTIME_ERRORS as exc:
         return JSONResponse(
-            status_code=502,
+            status_code=429 if isinstance(exc, HttpBudgetExhausted) else 502,
             content=governed_read_failure_payload(exc),
         )
+    except InitialAcquisitionRejected as exc:
+        headers = (
+            {"X-HTTP-Budget-Operation-ID": exc.http_budget.operation_id}
+            if exc.http_budget is not None else None
+        )
+        raise HTTPException(status_code=500, detail=str(exc), headers=headers) from exc
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        if artifacts is not None and (usage := getattr(prepared, "http_budget", None)) is not None:
+            usage.record_delivery_failure(exc, "persisting_job")
+        headers = _http_budget_error_headers(exc, prepared=prepared)
+        raise HTTPException(status_code=500, detail=str(exc), headers=headers) from exc
     finally:
         if prepared is not None:
             prepared.close()
@@ -892,7 +949,7 @@ def bootstrap_monitor_scope(scope_id: int, body: BootstrapScopeRequest):
 @router.post("/monitor-scopes/{scope_id}/run", response_model=Job, status_code=201)
 def run_monitor_scope(scope_id: int, body: RunScopeRequest):
     from web_listening.blocks.scope_lookup import HistoricalScopeMismatchError
-    from web_listening.blocks.staged_workflow import ArchiveRunDeliveryError
+    from web_listening.blocks.staged_workflow import ArchiveRunDeliveryError, InitialAcquisitionRejected
     from web_listening.blocks.staged_workflow import run_scope as staged_run_scope
 
     prepared = None
@@ -906,6 +963,7 @@ def run_monitor_scope(scope_id: int, body: RunScopeRequest):
             max_depth=body.max_depth,
             max_pages=body.max_pages,
             max_files=body.max_files,
+            **({"http_budget": body.http_budget} if body.http_budget is not None else {}),
         )
 
         def _runner(progress):
@@ -932,6 +990,7 @@ def run_monitor_scope(scope_id: int, body: RunScopeRequest):
                 progress=90,
             )
             return {
+                "http_budget": getattr(artifacts, "http_budget", None),
                 "scope_id": artifacts.result.scope_id or scope_id,
                 "run_id": artifacts.result.run_id,
                 "produced_artifacts": {
@@ -940,23 +999,35 @@ def run_monitor_scope(scope_id: int, body: RunScopeRequest):
                 },
             }
 
+        usage = getattr(prepared, "http_budget", None)
         return execute_job(
             job_type="scope.run",
             scope_id=scope_id,
             runner=_runner,
             defer_persistence=True,
+            **({"http_budget_operation": usage} if usage is not None else {}),
         )
     except AccessRejectedError as exc:
         status_code = 403 if exc.envelope.outcome == "reject" else 502
         return JSONResponse(
             status_code=status_code,
             content=access_rejection_payload(exc),
+            headers=(
+                {"X-HTTP-Budget-Operation-ID": exc.http_budget_operation_id}
+                if exc.http_budget_operation_id is not None else None
+            ),
         )
     except GOVERNED_READ_RUNTIME_ERRORS as exc:
         return JSONResponse(
-            status_code=502,
+            status_code=429 if isinstance(exc, HttpBudgetExhausted) else 502,
             content=governed_read_failure_payload(exc),
         )
+    except InitialAcquisitionRejected as exc:
+        headers = (
+            {"X-HTTP-Budget-Operation-ID": exc.http_budget.operation_id}
+            if exc.http_budget is not None else None
+        )
+        raise HTTPException(status_code=500, detail=str(exc), headers=headers) from exc
     except HTTPException:
         raise
     except HistoricalScopeMismatchError as exc:
@@ -968,7 +1039,10 @@ def run_monitor_scope(scope_id: int, body: RunScopeRequest):
         if artifacts is not None and getattr(artifacts, "archive_backed", False):
             failure = artifacts.delivery_error(prepared.scope_path, "persisting_job", exc)
             return JSONResponse(status_code=500, content=failure.to_delivery_payload())
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        if artifacts is not None and (usage := getattr(prepared, "http_budget", None)) is not None:
+            usage.record_delivery_failure(exc, "persisting_job")
+        headers = _http_budget_error_headers(exc, prepared=prepared)
+        raise HTTPException(status_code=500, detail=str(exc), headers=headers) from exc
     finally:
         if prepared is not None:
             prepared.close()
@@ -1093,24 +1167,69 @@ def get_latest_scope_report(scope_id: int):
 @router.get(
     "/monitor-scopes/{scope_id}/manifest/latest", response_model=ArtifactEnvelope
 )
-def get_latest_scope_manifest(scope_id: int):
+def get_latest_scope_manifest(
+    scope_id: int,
+    response: Response,
+    http_budget_id: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
+    http_budget_limit: Annotated[int | None, Query(ge=0, le=2**63 - 1)] = None,
+):
     from web_listening.blocks.staged_workflow import (
         export_manifest as staged_export_manifest,
     )
 
+    if (http_budget_id is None) != (http_budget_limit is None):
+        raise HTTPException(status_code=422, detail="Supply http_budget_id and http_budget_limit together.")
+    http_budget = (
+        HttpBudgetSpec(budget_id=http_budget_id, limit=http_budget_limit)
+        if http_budget_id is not None and http_budget_limit is not None else None
+    )
+    usage = None
     try:
+        if http_budget is not None:
+            http_budget.open().check_existing_limit()
         envelope = load_latest_scope_manifest_artifact_or_create(
             db_path=settings.db_path,
             scope_id=scope_id,
-            resolve_scope_path=_resolve_scope_path,
+            resolve_scope_path=(
+                partial(_resolve_scope_path, exact_identity=True) if http_budget is not None else _resolve_scope_path
+            ),
             export_manifest=staged_export_manifest,
+            http_budget=http_budget,
         )
+        usage = envelope.http_budget_operation
+        try:
+            with http_budget_delivery_stage(usage, "reading_artifact"):
+                content = _read_text_if_present(envelope.artifact_path)
+            if usage is not None:
+                usage.finish("completed")
+        finally:
+            if usage is not None:
+                envelope.job = persist_manifest_job_stop(db_path=settings.db_path, job=envelope.job)
+    except HttpBudgetLimitConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except HttpBudgetError as exc:
+        headers = {"X-HTTP-Budget-Operation-ID": usage.operation_id} if usage is not None else None
+        return JSONResponse(status_code=502, content=governed_read_failure_payload(exc), headers=headers)
+    except ScopeNotFoundError as exc:
+        if http_budget is None:
+            raise
+        raise HTTPException(status_code=404, detail=str(exc), headers=_http_budget_error_headers(exc)) from exc
     except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail=str(exc), headers=_http_budget_error_headers(exc)) from exc
+    except HTTPException as exc:
+        if headers := _http_budget_error_headers(exc):
+            exc.headers = {**(exc.headers or {}), **headers}
+        raise
+    except Exception as exc:
+        if headers := _http_budget_error_headers(exc):
+            raise HTTPException(status_code=500, detail=str(exc), headers=headers) from exc
+        raise
+    if usage is not None:
+        response.headers["X-HTTP-Budget-Operation-ID"] = usage.operation_id
     return ArtifactEnvelope(
         job=envelope.job,
         artifact_path=envelope.artifact_path,
-        content=_read_text_if_present(envelope.artifact_path),
+        content=content,
         report_payload=envelope.report_payload,
     )
 

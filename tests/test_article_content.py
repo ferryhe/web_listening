@@ -837,3 +837,25 @@ def test_extraction_document_count_drives_quality_gate(output):
     assert result.has_data
     assert result.data["extraction_metadata"]["document_link_count"] == 1
     assert result.data["extraction_metadata"]["link_count"] == 1
+
+
+def test_compiled_article_reuses_shared_http_allowance_without_bypassing_it(output, monkeypatch):
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("the compiled Site Skill registry requires Linux")
+    from tests.fixtures.article_content.loopback import loopback_authority
+    from web_listening.blocks.http_budget import HttpBudgetExhausted, HttpBudgetSpec
+    from web_listening.config import settings
+
+    monkeypatch.setattr(settings, "db_path", output.parent / "state.db")
+    budget = HttpBudgetSpec(budget_id="article/day", limit=3)
+    with loopback_authority(output.parent / "fixture") as (kwargs, seen):
+        result = article.fetch_article_content(**kwargs, http_budget=budget)
+        with pytest.raises(HttpBudgetExhausted) as failure:
+            article.fetch_article_content(**kwargs, http_budget=budget)
+    assert seen == ["/robots.txt", "/news", "/robots.txt"]
+    assert result.meta["http_budget"]["used_this_operation"] == 2
+    receipt = failure.value.usage.receipt()
+    assert (receipt["used_before"], receipt["used_this_operation"], receipt["remaining"]) == (2, 1, 0)
+    assert receipt["events"][-1]["url"].endswith("/news")

@@ -19,6 +19,7 @@ from web_listening.blocks.acquisition_terminal import (
 from web_listening.blocks.crawler import Crawler, FetchResult
 from web_listening.blocks.diff import extract_links, find_document_links
 from web_listening.blocks.governed_read import ROLLBACK_REQUIRED_READ_ERRORS
+from web_listening.blocks.http_budget import http_request_context
 from web_listening.contracts import (
     AcquisitionAttempt as ContractAcquisitionAttempt,
     CaptureContent,
@@ -282,11 +283,14 @@ class GovernedAcquisitionGateway:
         attempt_artifacts: list[tuple[Mapping[str, Any], ...]] = []
         last_request: CaptureRequest | None = None
         last_result: CaptureResult | None = None
-        for step in self.plan.steps:
+        for attempt, step in enumerate(self.plan.steps, start=1):
             request = self._request(url, run_id, scope_id, step, content_kind)
             last_request = request
             try:
-                result = self.registry.execute(request)
+                with http_request_context(
+                    "download" if content_kind == "document" else "page", attempt=attempt
+                ):
+                    result = self.registry.execute(request)
             except ROLLBACK_REQUIRED_READ_ERRORS:
                 raise
             except Exception as exc:

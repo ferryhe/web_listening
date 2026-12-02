@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import inspect
 import json
+import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +14,7 @@ from web_listening.blocks.monitor_scope_planner import (
     load_monitor_scope_plan,
 )
 from web_listening.blocks.governed_read import ROLLBACK_REQUIRED_READ_ERRORS
+from web_listening.blocks.http_budget import HttpBudgetError, HttpBudgetOperation
 from web_listening.blocks.storage import Storage
 from web_listening.config import settings
 from web_listening.models import CrawlScope, Job
@@ -134,8 +137,12 @@ def persist_job_result(
     artifact_summary: dict[str, object] | None = None,
     acquisition_result: dict[str, object] | None = None,
     acquisition_result_v2: dict[str, object] | None = None,
+    http_budget: dict | None = None,
 ) -> Job:
     artifacts = produced_artifacts or {}
+    summary = artifact_summary or _summarize_artifacts(artifacts)
+    if http_budget is not None:
+        summary = {**summary, "http_budget": http_budget}
     if acquisition_result:
         from web_listening.contracts import AcquisitionBatchResult
 
@@ -171,7 +178,7 @@ def persist_job_result(
                 scope_id=scope_id,
                 run_id=run_id,
                 produced_artifacts=artifacts,
-                artifact_summary=artifact_summary or _summarize_artifacts(artifacts),
+                artifact_summary=summary,
                 acquisition_result=acquisition_result or {},
                 acquisition_result_v2=acquisition_result_v2,
                 error=error,
@@ -193,10 +200,11 @@ def execute_job(
     scope_id: int | None,
     runner: Callable[..., dict[str, object]],
     defer_persistence: bool = False,
+    http_budget_operation: HttpBudgetOperation | None = None,
 ) -> Job:
     if defer_persistence:
         return _execute_deferred_job(
-            job_type=job_type, scope_id=scope_id, runner=runner
+            job_type=job_type, scope_id=scope_id, runner=runner, http_budget_operation=http_budget_operation,
         )
     accepted_at = datetime.now(timezone.utc)
     storage = Storage(settings.db_path)
@@ -270,13 +278,30 @@ def execute_job(
     return updated
 
 
+def _committed_budget_run(usage: HttpBudgetOperation) -> tuple[int, int] | None:
+    try:
+        receipt = usage.receipt()
+        scope_id, run_id = receipt["scope_id"], receipt["run_id"]
+        if scope_id is None or not isinstance(run_id, int):
+            return None
+        with closing(Storage(settings.db_path, read_only=True)) as storage:
+            run = storage.get_crawl_run(run_id)
+        if run is not None and run.scope_id == scope_id and run.status == "completed":
+            return scope_id, run_id
+    except (HttpBudgetError, OSError, sqlite3.Error, ValueError):
+        # An unavailable store must not obscure the execution error.
+        pass
+    return None
+
+
 def _execute_deferred_job(
     *,
     job_type: str,
     scope_id: int | None,
     runner: Callable[..., dict[str, object]],
+    http_budget_operation: HttpBudgetOperation | None,
 ) -> Job:
-    """Persist one final job only after a governed scope execution succeeds."""
+    """Persist a final job after governed scope execution."""
     accepted_at = datetime.now(timezone.utc)
     started_at = datetime.now(timezone.utc)
     reporter = BufferedJobProgressReporter(
@@ -302,9 +327,20 @@ def _execute_deferred_job(
 
         if isinstance(exc, ArchiveRunDeliveryError):
             raise
+        failure_scope_id, failure_run_id = scope_id, None
+        summary = None
+        if http_budget_operation is not None:
+            summary = {
+                **_summarize_artifacts(None),
+                "http_budget_operation_id": http_budget_operation.operation_id,
+            }
+            if committed := _committed_budget_run(http_budget_operation):
+                failure_scope_id, failure_run_id = committed
         persist_job_result(
             job_type=job_type,
-            scope_id=scope_id,
+            scope_id=failure_scope_id,
+            run_id=failure_run_id,
+            artifact_summary=summary,
             error=str(exc),
             status="failed",
             accepted_at=accepted_at,
@@ -336,6 +372,7 @@ def _execute_deferred_job(
         stage_message="Job completed successfully.",
         artifact_summary=result.get("artifact_summary")
         or _summarize_artifacts(artifacts),
+        **({"http_budget": result["http_budget"]} if result.get("http_budget") is not None else {}),
     )
 
 
@@ -344,7 +381,10 @@ def resolve_scope_plan_path(
     *,
     scope: CrawlScope | None = None,
     data_dir: str | Path | None = None,
+    exact_identity: bool = False,
 ) -> Path:
+    from web_listening.blocks.scope_lookup import scope_matches_plan_identity
+
     root = Path(data_dir or settings.data_dir)
     if not root.exists():
         raise FileNotFoundError(
@@ -356,7 +396,7 @@ def resolve_scope_plan_path(
     pattern = "monitor_scope_*.yaml" if plans_root.exists() else "*.yaml"
 
     expected_fingerprint = None
-    if scope is not None:
+    if scope is not None and not exact_identity:
         expected_fingerprint = compute_scope_fingerprint(
             seed_url=scope.seed_url,
             allowed_page_prefixes=scope.allowed_page_prefixes,
@@ -368,6 +408,10 @@ def resolve_scope_plan_path(
         try:
             plan = load_monitor_scope_plan(candidate)
         except Exception:
+            continue
+        if exact_identity:
+            if scope is not None and plan.scope_id in {None, scope_id} and scope_matches_plan_identity(scope, plan):
+                return candidate
             continue
         if plan.scope_id == scope_id:
             return candidate

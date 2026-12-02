@@ -61,7 +61,7 @@ from web_listening.blocks.section_discovery import (
     render_markdown as render_discovery_markdown,
 )
 from web_listening.blocks.section_discovery import render_yaml as render_discovery_yaml
-from web_listening.blocks.storage import Storage
+from web_listening.blocks.storage import Storage, probe_historical_baselines
 from web_listening.blocks.tracking_report import (
     build_default_report_path as build_tracking_report_path,
 )
@@ -221,7 +221,7 @@ def _compile_acquisition_gateway(
     before_target_request=None,
     timeout_seconds=None,
 ):
-    """Resolve all governed authority before Storage (and therefore mutation) exists."""
+    """Resolve governed acquisition authority without opening execution storage."""
     if before_target_request is not None and not callable(before_target_request):
         raise TypeError("before_target_request must be callable")
     if timeout_seconds is not None and (
@@ -735,16 +735,17 @@ def _validate_run_scope_before_admission(
     plan: MonitorScopePlan, expected_scope_id: int | None,
 ) -> None:
     require_resolved_id = expected_scope_id is not None and plan.scope_id is None
-    if not require_resolved_id and not Path(settings.db_path).is_file():
-        return
+    db_path = Path(settings.db_path)
     try:
-        with closing(Storage(settings.db_path, read_only=True)) as storage:
-            archives_present = storage.has_historical_baselines()
+        if not require_resolved_id and (
+            not db_path.is_file() or not probe_historical_baselines(db_path)
+        ):
+            return
+        with closing(Storage(db_path, read_only=True)) as storage:
+            archives_present = not require_resolved_id or storage.has_historical_baselines()
             if plan.scope_id is not None:
                 if archives_present and (scope := storage.get_crawl_scope(plan.scope_id)) is not None:
                     historical_baseline_for_plan(storage, plan, scope)
-                return
-            if not (require_resolved_id or archives_present):
                 return
             try:
                 _, scope = find_scope_for_plan(storage, plan)

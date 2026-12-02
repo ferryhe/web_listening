@@ -9,6 +9,7 @@ import re
 import secrets
 import threading
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import wraps
@@ -104,6 +105,27 @@ class _ExecutionCreatedDirectoryOwnership:
     descriptor: int
 
 
+def _open_read_only_database(db_path: Path) -> sqlite3.Connection:
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    return sqlite3.connect(uri, uri=True, check_same_thread=False)
+
+
+def _has_historical_baselines(conn: sqlite3.Connection) -> bool:
+    # Older tracking databases do not have the receipt table yet.
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'historical_baseline_imports'"
+    ).fetchone()
+    return table is not None and conn.execute(
+        "SELECT 1 FROM historical_baseline_imports LIMIT 1"
+    ).fetchone() is not None
+
+
+def probe_historical_baselines(db_path: Path) -> bool:
+    """Check for any committed archive receipt without constructing execution storage."""
+    with closing(_open_read_only_database(db_path)) as conn:
+        return _has_historical_baselines(conn)
+
+
 @_serialize_public_storage_operations
 class Storage:
     def __init__(self, db_path: Path, *, read_only: bool = False):
@@ -117,7 +139,7 @@ class Storage:
         ] = []
         self._execution_cleanup_lock = _EXECUTION_ARTIFACT_CLEANUP_LOCK
         if read_only:
-            self.conn = sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, check_same_thread=False)
+            self.conn = _open_read_only_database(self.db_path)
         else:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
@@ -3173,13 +3195,7 @@ class Storage:
         return row is not None
 
     def has_historical_baselines(self) -> bool:
-        # Read-only callers can encounter databases from before archive import existed.
-        table = self.conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'historical_baseline_imports'"
-        ).fetchone()
-        return table is not None and self.conn.execute(
-            "SELECT 1 FROM historical_baseline_imports LIMIT 1"
-        ).fetchone() is not None
+        return _has_historical_baselines(self.conn)
 
     def get_historical_baseline(self, scope_id: int) -> dict | None:
         row = self.conn.execute(

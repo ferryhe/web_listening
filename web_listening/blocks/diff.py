@@ -94,9 +94,26 @@ def _has_xml_prefix(sample: str) -> bool:
     )
 
 
+def html_document_base(parsed, observation_url: str) -> str:
+    base = next(
+        (tag for tag in parsed.find_all("base", href=True) if tag.find_parent("template") is None),
+        None,
+    )
+    if base is None:
+        return observation_url
+    try:
+        resolved = urljoin(observation_url, base["href"].strip())
+        if urlsplit(resolved).scheme.lower() not in {"data", "javascript"}:
+            return resolved
+    except ValueError:
+        pass
+    return observation_url
+
+
 def extract_page_links(
     html: str, base_url: str, *, include_directory_entries: bool = False,
     content_type: str = "",
+    archive_directory: bool = False,
 ) -> tuple[list[str], list[DirectoryEntry] | None]:
     """Keep the URL view and, for comparable HTML, labeled anchors in heading context."""
     from bs4 import BeautifulSoup, NavigableString, Tag
@@ -110,10 +127,10 @@ def extract_page_links(
     legacy_xml = _has_xml_prefix(raw_prefix[:256].lower())
     soup = BeautifulSoup(html, "xml" if legacy_xml else "lxml")
 
-    def resolved_anchors(parsed):
+    def resolved_anchors(parsed, document_base):
         anchors = {}
         for tag in parsed.find_all("a", href=True):
-            target_url = urljoin(base_url, tag["href"])
+            target_url = urljoin(document_base, tag["href"])
             if urlparse(target_url).scheme in ("http", "https"):
                 anchors[id(tag)] = target_url
         return anchors
@@ -133,7 +150,8 @@ def extract_page_links(
                 links.append(href)
         links = sorted(set(links))
     else:
-        anchors = resolved_anchors(soup)
+        document_base = html_document_base(soup, base_url) if archive_directory else base_url
+        anchors = resolved_anchors(soup, document_base)
         links = sorted(set(anchors.values()))
     if not compare_directory:
         return links, None
@@ -145,7 +163,11 @@ def extract_page_links(
         root = soup.find()
         if root is None or root.name.lower() != "html":
             return links, None
-        anchors = resolved_anchors(soup)
+        body = root.find("body") if archive_directory else None
+        document_base = html_document_base(soup, base_url) if archive_directory else base_url
+        anchors = resolved_anchors(body if body is not None else soup, document_base)
+        if body is not None:
+            links = sorted(set(anchors.values()))
 
     styled_tags = soup.select("[style]")
     styles = {id(tag): _inline_presentation(tag["style"]) for tag in styled_tags}

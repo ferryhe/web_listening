@@ -891,9 +891,11 @@ def bootstrap_monitor_scope(scope_id: int, body: BootstrapScopeRequest):
 
 @router.post("/monitor-scopes/{scope_id}/run", response_model=Job, status_code=201)
 def run_monitor_scope(scope_id: int, body: RunScopeRequest):
+    from web_listening.blocks.staged_workflow import ArchiveRunDeliveryError
     from web_listening.blocks.staged_workflow import run_scope as staged_run_scope
 
     prepared = None
+    artifacts = None
     try:
         prepared = _prepare_scope_execution_authority(
             scope_id,
@@ -906,6 +908,7 @@ def run_monitor_scope(scope_id: int, body: RunScopeRequest):
         )
 
         def _runner(progress):
+            nonlocal artifacts
             progress.update(
                 stage="loading_scope",
                 stage_message="Using sealed scope authority for incremental run.",
@@ -956,6 +959,12 @@ def run_monitor_scope(scope_id: int, body: RunScopeRequest):
     except HTTPException:
         raise
     except Exception as exc:
+        if isinstance(exc, ArchiveRunDeliveryError):
+            prepared = None
+            return JSONResponse(status_code=500, content=exc.to_delivery_payload())
+        if artifacts is not None and getattr(artifacts, "archive_backed", False):
+            failure = artifacts.delivery_error(prepared.scope_path, "persisting_job", exc)
+            return JSONResponse(status_code=500, content=failure.to_delivery_payload())
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     finally:
         if prepared is not None:

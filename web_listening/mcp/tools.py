@@ -347,7 +347,10 @@ def web_listening_run_scope(
 ) -> dict[str, Any]:
     """Run an initialized monitor scope incrementally and return its job envelope."""
 
+    from web_listening.blocks.staged_workflow import ArchiveRunDeliveryError
+
     prepared = None
+    artifacts = None
     try:
         from web_listening.blocks.job_orchestration import persist_job_result
         from web_listening.blocks.staged_workflow import (
@@ -388,6 +391,12 @@ def web_listening_run_scope(
     except GOVERNED_READ_RUNTIME_ERRORS as exc:
         return governed_read_failure_payload(exc)
     except Exception as exc:
+        if isinstance(exc, ArchiveRunDeliveryError):
+            prepared = None
+            return exc.to_delivery_payload()
+        if artifacts is not None and getattr(artifacts, "archive_backed", False):
+            failure = artifacts.delivery_error(scope_path, "persisting_job", exc)
+            return failure.to_delivery_payload()
         return _error_result(
             "web_listening_run_scope",
             code="workflow_run_failed",

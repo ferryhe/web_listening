@@ -118,8 +118,13 @@ def test_extract_links_from_atom_and_sitemap_index_keep_the_xml_view():
       <entry><link href="{url}/atom"/></entry></feed>'''
     sitemap = f'''<?xml version="1.0"?><sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
       <sitemap><loc>{url}/sitemap.xml</loc></sitemap></sitemapindex>'''
-    assert extract_page_links(atom, url, include_directory_entries=True) == ([f"{url}/atom"], None)
-    assert extract_page_links(sitemap, url, include_directory_entries=True) == ([f"{url}/sitemap.xml"], None)
+    for archive_directory in (False, True):
+        assert extract_page_links(
+            atom, url, include_directory_entries=True, archive_directory=archive_directory,
+        ) == ([f"{url}/atom"], None)
+        assert extract_page_links(
+            sitemap, url, include_directory_entries=True, archive_directory=archive_directory,
+        ) == ([f"{url}/sitemap.xml"], None)
 
 
 def test_directory_leading_text_requires_a_captured_html_media_type():
@@ -309,3 +314,21 @@ def test_find_document_links():
 
 def test_find_document_links_empty():
     assert find_document_links([]) == []
+
+
+
+def test_archive_directory_uses_first_document_base_for_html_and_xhtml():
+    url = "https://example.com/research/directory/"
+    source = (
+        '<html><head><base href="/archive/"/><base href="/ignored/"/></head>'
+        '<body><main><h1>Reports</h1><a href="reports/new">New report</a></main></body></html>'
+    )
+    for prefix, media_type in (("", "text/html"), ('<?xml version="1.0"?>', "application/xhtml+xml")):
+        links, entries = extract_page_links(
+            prefix + source, url, include_directory_entries=True, content_type=media_type, archive_directory=True,
+        )
+        assert links == ["https://example.com/archive/reports/new"]
+        assert [entry.target_url for entry in entries] == links
+    links, entries = extract_page_links(source, url, include_directory_entries=True, content_type="text/html")
+    assert links == [f"{url}reports/new"]
+    assert [entry.target_url for entry in entries] == links

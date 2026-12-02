@@ -1,0 +1,74 @@
+{
+  "fixture_representation": "project-authored factual projection of selected public report links",
+  "source_evidence": {
+    "archive": {
+      "original_url": "https://www.soa.org/research/topics/artificial-intelligence-res-report-list/",
+      "wayback_replay_url": "https://web.archive.org/web/20260713024916id_/https://www.soa.org/research/topics/artificial-intelligence-res-report-list/",
+      "observed_at": "2026-07-13T02:49:16Z",
+      "wayback_response_sha256": "ed3ee058453d8bc0a3ecd9237b6518bbedf2cfc5a9220539f878051999da0a67"
+    },
+    "current": {
+      "source_url": "https://www.soa.org/research/topics/artificial-intelligence-res-report-list/",
+      "verification_started_at": "2026-12-02T02:18:11Z",
+      "verification_completed_at": "2026-12-02T02:18:18Z"
+    }
+  },
+  "import": {
+    "decision": "initialize_unused_scope",
+    "scope_id": 1,
+    "scope_fingerprint": "54d290a2d6a34df5cc327b91fdd67d7c9c270540c674c17c1fe7efc3e2c73ba8",
+    "run_id": 1,
+    "archive_sha256": "b1f362d57b881af4cc479b3f4e7bceb901e83c01f8829c32b42cdb5046ebb2d8",
+    "archive_source": "Project-authored factual projection of https://web.archive.org/web/20260713024916id_/https://www.soa.org/research/topics/artificial-intelligence-res-report-list/",
+    "coverage": {
+      "evidence": "This offline fixture represents one SOA directory page and a selected subset of its factual links.",
+      "expected_page_urls": [
+        "https://www.soa.org/research/topics/artificial-intelligence-res-report-list/"
+      ]
+    },
+    "imported_at": "2026-12-02T02:23:48.871593Z",
+    "pages": [
+      {
+        "original_url": "https://www.soa.org/research/topics/artificial-intelligence-res-report-list/",
+        "observed_at": "2026-07-13T02:49:16Z",
+        "raw_sha256": "66c56612fc321591e6a961923144a1eb023e03d89b42a43f6545c02373c89538",
+        "byte_count": 330,
+        "encoding": "utf-8",
+        "snapshot_id": 1
+      }
+    ]
+  },
+  "comparison": {
+    "run_id": 2,
+    "new_url": "https://www.soa.org/resources/research-reports/2026/ai-life-uw-transition/",
+    "snapshot": {
+      "origin": "governed_run",
+      "source_id": "soa",
+      "page_url": "https://www.soa.org/research/topics/artificial-intelligence-res-report-list/",
+      "run_id": 2,
+      "snapshot_id": 2,
+      "attempt_id": "1c681d8cb2be2276c538a19aa67b12491fa504307a6178406aff60301ed0769f",
+      "observed_at": "2026-12-02T02:23:48.940708Z"
+    },
+    "prior_snapshot": {
+      "origin": "external_archive",
+      "source_id": "soa",
+      "page_url": "https://www.soa.org/research/topics/artificial-intelligence-res-report-list/",
+      "run_id": 1,
+      "snapshot_id": 1,
+      "attempt_id": "918ab10a4fab0f8224e552cacf193e2bf15d686eb484d9dd32977868644f93b5",
+      "observed_at": "2026-07-13T02:49:16Z",
+      "original_url": "https://www.soa.org/research/topics/artificial-intelligence-res-report-list/",
+      "raw_sha256": "66c56612fc321591e6a961923144a1eb023e03d89b42a43f6545c02373c89538",
+      "byte_count": 330,
+      "encoding": "utf-8",
+      "archive_sha256": "b1f362d57b881af4cc479b3f4e7bceb901e83c01f8829c32b42cdb5046ebb2d8",
+      "archive_source": "Project-authored factual projection of https://web.archive.org/web/20260713024916id_/https://www.soa.org/research/topics/artificial-intelligence-res-report-list/",
+      "imported_at": "2026-12-02T02:23:48.871593Z"
+    }
+  },
+  "repeat": {
+    "run_id": 3,
+    "new_urls": []
+  }
+}

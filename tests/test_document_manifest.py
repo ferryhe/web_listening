@@ -1,5 +1,6 @@
 from pathlib import Path
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 
 import yaml
@@ -220,11 +221,15 @@ selected_sections:
         )
         markdown = render_markdown(manifest)
         yaml_manifest = render_manifest_yaml_text(manifest)
+        existing_yaml = tmp_path / "document_manifest_demo.yaml"
+        existing_report = tmp_path / "document_manifest_demo.md"
+        existing_yaml.write_bytes(yaml_manifest.encode("utf-8"))
+        existing_report.write_bytes(markdown.encode("utf-8"))
         handoff = build_web_listening_manifest_v1(
             scope_path,
             storage=storage,
-            yaml_path=tmp_path / "document_manifest_demo.yaml",
-            report_path=tmp_path / "document_manifest_demo.md",
+            yaml_path=existing_yaml,
+            report_path=existing_report,
             manifest_json_path=tmp_path / "web_listening_manifest_demo.json",
             generated_at=datetime(2026, 4, 7, 15, 30, 0, tzinfo=timezone.utc),
             acquisition_profile_path=profile_path,
@@ -257,7 +262,12 @@ selected_sections:
     assert handoff["status"]["counts"]["discovered_items"] == 2
     assert handoff["artifacts"]["structured_exports"][0]["kind"] == "web_listening_manifest_json"
     assert handoff["artifacts"]["structured_exports"][0]["sha256"] is None
-    assert handoff["artifacts"]["compatibility_exports"][0]["kind"] == "document_manifest_yaml"
+    artifact_hashes = {row["kind"]: row["sha256"] for row in handoff["artifacts"]["compatibility_exports"]}
+    assert artifact_hashes == {
+        "document_manifest_yaml": sha256(existing_yaml.read_bytes()).hexdigest(),
+        "document_manifest_markdown": sha256(existing_report.read_bytes()).hexdigest(),
+    }
+    assert [row["sha256"] for row in handoff["artifacts"]["reports"]] == [artifact_hashes["document_manifest_markdown"]]
     assert handoff["artifact_root"] == "."
     assert handoff["extensions"]["acquisition"]["source"] == "persisted_exact_run"
     assert handoff["extensions"]["acquisition"]["latest_attempt"]["adapter"] == "legacy_compatibility_import"

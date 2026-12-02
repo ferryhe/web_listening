@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import base64
 from importlib import import_module
 import json
 import math
+import os
 from pathlib import Path
+import sqlite3
 from typing import Any
 
 from web_listening.blocks.bootstrap_summary import (
@@ -17,6 +20,7 @@ from web_listening.blocks.bootstrap_summary import summarize_monitor_scope_boots
 from web_listening.blocks.acquisition_gateway import (
     AcquisitionOutcome,
     GovernedAcquisitionGateway,
+    redact_persisted_value,
 )
 from web_listening.blocks.document_manifest import (
     build_scope_document_manifest,
@@ -43,7 +47,7 @@ from web_listening.blocks.monitor_scope_planner import (
 from web_listening.blocks.monitor_scope_planner import (
     render_yaml_text as render_scope_yaml,
 )
-from web_listening.blocks.scope_lookup import find_scope_for_plan
+from web_listening.blocks.scope_lookup import find_scope_for_plan, historical_baseline_for_plan
 from web_listening.blocks.section_discovery import (
     CatalogSectionInventory,
     SectionDiscoverer,
@@ -72,7 +76,7 @@ from web_listening.blocks.tree_bootstrap_workflow import (
     render_markdown as render_bootstrap_run_markdown,
 )
 from web_listening.blocks.tree_bootstrap_workflow import run_bootstrap
-from web_listening.blocks.tree_crawler import TreeCrawler
+from web_listening.blocks.tree_crawler import CommittedTreeRunError, TreeCrawler
 from web_listening.blocks.tree_run_workflow import (
     RunResult,
     build_default_report_path as build_run_report_path,
@@ -81,7 +85,7 @@ from web_listening.blocks.tree_run_workflow import (
     render_markdown as render_run_markdown,
 )
 from web_listening.config import settings
-from web_listening.models import CrawlScope
+from web_listening.models import CrawlScope, Job
 from web_listening.tree_defaults import PRODUCTION_TREE_LIMITS
 from web_listening.tree_targets import TreeTarget
 from web_listening.tree_targets import filter_tree_targets, load_tree_targets
@@ -697,6 +701,7 @@ class PreparedScopeExecution:
     execution_seed_url: str
     acquisition_gateway: GovernedAcquisitionGateway
     admitted_seed: AcquisitionOutcome
+    expected_scope_id: int | None = None
 
     def validate_admitted_seed(self) -> None:
         request = getattr(self.admitted_seed, "request", None)
@@ -711,6 +716,14 @@ class PreparedScopeExecution:
 
     def close(self) -> None:
         self.acquisition_gateway.close()
+
+
+def _check_resolved_scope_id(expected_scope_id: int | None, resolved_scope_id: int | None) -> None:
+    if expected_scope_id is not None and resolved_scope_id != expected_scope_id:
+        raise ValueError(
+            f"scope_path resolves to stored scope_id={resolved_scope_id}, not requested scope_id={expected_scope_id}. "
+            "Use the approved scope file for the requested scope."
+        )
 
 
 def prepare_scope_execution(
@@ -736,6 +749,13 @@ def prepare_scope_execution(
         raise ValueError(
             f"scope_path authority is for scope_id={plan.scope_id}, not {expected_scope_id}"
         )
+    if operation == "run" and expected_scope_id is not None and plan.scope_id is None:
+        try:
+            with closing(Storage(settings.db_path, read_only=True)) as storage:
+                _, stored_scope = find_scope_for_plan(storage, plan)
+        except sqlite3.Error as exc:
+            raise ValueError("Use a tracking database with the requested initialized scope.") from exc
+        _check_resolved_scope_id(expected_scope_id, stored_scope.id)
     fallback_depth = (
         PRODUCTION_TREE_LIMITS.max_depth if operation == "bootstrap" else None
     )
@@ -785,6 +805,7 @@ def prepare_scope_execution(
             execution_seed_url=execution_seed_url,
             acquisition_gateway=gateway,
             admitted_seed=admitted_seed,
+            expected_scope_id=expected_scope_id,
         )
         prepared.validate_admitted_seed()
         return prepared
@@ -835,11 +856,56 @@ class ScopeBootstrapArtifacts:
     summary_path: Path | None = None
 
 
+class ArchiveRunDeliveryError(RuntimeError):
+    """A committed archive-backed run remains exportable after delivery failed."""
+
+    def __init__(
+        self, scope_path: str | Path, scope_id: int, run_id: int, stage: str, cause: BaseException,
+    ):
+        self.scope_id = scope_id
+        self.run_id = run_id
+        self.stage = stage
+        self.cause_type = type(cause).__name__
+        self.reason = redact_persisted_value(str(cause)) or self.cause_type
+        self.recovery_args = [
+            "web-listening", "export-manifest", "--scope-path", str(scope_path),
+            "--run-id", str(run_id), "--json",
+        ]
+        super().__init__(
+            f"Scope {scope_id} run {run_id} was committed, but delivery failed during "
+            f"{stage.replace('_', ' ')}: {self.reason}. Recover the committed run with "
+            f'web-listening export-manifest --scope-path "{scope_path}" --run-id {run_id} --json.'
+        )
+
+    def to_delivery_payload(self) -> dict[str, object]:
+        payload = Job(
+            job_type="scope.run",
+            status="failed",
+            stage=self.stage,
+            stage_message=str(self),
+            scope_id=self.scope_id,
+            run_id=self.run_id,
+            error=str(self),
+            error_code="scope.run_delivery_failed",
+            error_detail={
+                "run_status": "completed",
+                "cause": {"type": self.cause_type, "message": self.reason},
+                "recovery": {"argv": self.recovery_args},
+            },
+        ).to_delivery_payload()
+        payload["next_action"] = "export_manifest"
+        return payload
+
+
 @dataclass(slots=True)
 class ScopeRunArtifacts:
     plan: Any
     result: RunResult
     report_path: Path
+    archive_backed: bool = False
+
+    def delivery_error(self, scope_path: str | Path, stage: str, cause: BaseException) -> ArchiveRunDeliveryError:
+        return ArchiveRunDeliveryError(scope_path, self.result.scope_id, self.result.run_id, stage, cause)
 
 
 @dataclass(slots=True)
@@ -1149,10 +1215,24 @@ def run_scope(
     acquisition_gateway = prepared.acquisition_gateway
     storage = None
     processor = None
+    crawl = None
+    archive_backed = False
+    stage = "closing_resources"
+
+    def delivery_error(cause: BaseException, failure_stage: str) -> ArchiveRunDeliveryError | None:
+        if archive_backed and crawl is not None:
+            return ArchiveRunDeliveryError(
+                prepared.scope_path, crawl.scope.id, crawl.run.id, failure_stage, cause,
+            )
+        return None
+
     try:
         storage = Storage(settings.db_path)
         processor = DocumentProcessor(storage=storage) if download_files else None
         _, stored_scope = find_scope_for_plan(storage, plan)
+        _check_resolved_scope_id(getattr(prepared, "expected_scope_id", None), stored_scope.id)
+        if stored_scope.baseline_run_id is not None:
+            archive_backed = historical_baseline_for_plan(storage, plan, stored_scope) is not None
         scoped_run = CrawlScope(
             **{
                 **stored_scope.model_dump(),
@@ -1178,6 +1258,7 @@ def run_scope(
             crawl = tree.run_scope(
                 scoped_run, institution=plan.display_name, download_files=download_files
             )
+        stage = "preparing_report"
         result = RunResult(
             catalog=plan.catalog,
             site_key=plan.site_key,
@@ -1196,8 +1277,16 @@ def run_scope(
             missing_files=len(crawl.missing_files),
             page_failures=len(crawl.page_failures),
             file_failures=len(crawl.file_failures),
-            notes="",
+            notes=getattr(crawl, "archive_coverage_note", ""),
         )
+    except CommittedTreeRunError as exc:
+        raise ArchiveRunDeliveryError(
+            prepared.scope_path, exc.result.scope.id, exc.result.run.id, "closing_transaction", exc.failure,
+        ) from exc.failure
+    except BaseException as exc:
+        if error := delivery_error(exc, stage):
+            raise error from exc
+        raise
     finally:
         cleanup_failures = []
         active_failure = __import__("sys").exc_info()[0] is not None
@@ -1209,26 +1298,36 @@ def run_scope(
                 except BaseException as exc:
                     cleanup_failures.append(exc)
         if cleanup_failures and not active_failure:
-            raise cleanup_failures[0]
+            failure = cleanup_failures[0]
+            if error := delivery_error(failure, "closing_resources"):
+                raise error from failure
+            raise failure
 
-    resolved_report_path = (
-        Path(report_path)
-        if report_path
-        else build_run_report_path(f"scope_{plan.site_key}")
+    try:
+        resolved_report_path = (
+            Path(report_path)
+            if report_path
+            else build_run_report_path(f"scope_{plan.site_key}")
+        )
+        resolved_report_path.parent.mkdir(parents=True, exist_ok=True)
+        resolved_report_path.write_text(
+            render_run_markdown(
+                [result],
+                catalog=f"scope_{plan.site_key}",
+                max_depth=effective_max_depth,
+                max_pages=effective_max_pages,
+                max_files=effective_max_files,
+                download_files=download_files,
+            ),
+            encoding="utf-8",
+        )
+    except BaseException as exc:
+        if error := delivery_error(exc, "writing_report"):
+            raise error from exc
+        raise
+    return ScopeRunArtifacts(
+        plan=plan, result=result, report_path=resolved_report_path, archive_backed=archive_backed,
     )
-    resolved_report_path.parent.mkdir(parents=True, exist_ok=True)
-    resolved_report_path.write_text(
-        render_run_markdown(
-            [result],
-            catalog=f"scope_{plan.site_key}",
-            max_depth=effective_max_depth,
-            max_pages=effective_max_pages,
-            max_files=effective_max_files,
-            download_files=download_files,
-        ),
-        encoding="utf-8",
-    )
-    return ScopeRunArtifacts(plan=plan, result=result, report_path=resolved_report_path)
 
 
 def report_scope(
@@ -1286,7 +1385,6 @@ def export_manifest(
     acquisition_profile_path: str | Path | None = None,
     capture_attempt_path: str | Path | None = None,
 ) -> ManifestArtifacts:
-    plan = load_monitor_scope_plan(scope_path)
     storage = Storage(settings.db_path)
     try:
         manifest = build_scope_document_manifest(
@@ -1296,33 +1394,17 @@ def export_manifest(
             acquisition_profile_path=acquisition_profile_path,
             capture_attempt_path=capture_attempt_path,
         )
-    finally:
-        storage.close()
-    resolved_yaml_path = (
-        Path(yaml_path)
-        if yaml_path
-        else build_default_manifest_yaml_path(plan.site_key)
-    )
-    resolved_report_path = (
-        Path(report_path)
-        if report_path
-        else build_default_manifest_report_path(plan.site_key)
-    )
-    resolved_json_path = (
-        Path(manifest_json_path)
-        if manifest_json_path
-        else build_default_manifest_json_path(plan.site_key)
-    )
-    resolved_yaml_path.parent.mkdir(parents=True, exist_ok=True)
-    resolved_report_path.parent.mkdir(parents=True, exist_ok=True)
-    resolved_json_path.parent.mkdir(parents=True, exist_ok=True)
-    resolved_yaml_path.write_text(render_manifest_yaml(manifest), encoding="utf-8")
-    resolved_report_path.write_text(
-        render_manifest_markdown(manifest), encoding="utf-8"
-    )
-
-    storage = Storage(settings.db_path)
-    try:
+        resolved_yaml_path = (
+            Path(yaml_path) if yaml_path else build_default_manifest_yaml_path(manifest.site_key)
+        )
+        resolved_report_path = (
+            Path(report_path) if report_path else build_default_manifest_report_path(manifest.site_key)
+        )
+        resolved_json_path = (
+            Path(manifest_json_path) if manifest_json_path else build_default_manifest_json_path(manifest.site_key)
+        )
+        rendered_yaml = render_manifest_yaml(manifest).replace("\n", os.linesep).encode("utf-8")
+        rendered_report = render_manifest_markdown(manifest).replace("\n", os.linesep).encode("utf-8")
         manifest_json = build_web_listening_manifest_v1(
             scope_path,
             storage=storage,
@@ -1333,12 +1415,17 @@ def export_manifest(
             acquisition_profile_path=acquisition_profile_path,
             capture_attempt_path=capture_attempt_path,
             precomputed_acquisition_evidence=manifest.acquisition_evidence,
+            rendered_yaml=rendered_yaml,
+            rendered_report=rendered_report,
         )
     finally:
         storage.close()
-    resolved_json_path.write_text(
-        render_web_listening_manifest_json(manifest_json), encoding="utf-8"
-    )
+    resolved_yaml_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved_report_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved_json_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved_yaml_path.write_bytes(rendered_yaml)
+    resolved_report_path.write_bytes(rendered_report)
+    resolved_json_path.write_text(render_web_listening_manifest_json(manifest_json), encoding="utf-8")
     return ManifestArtifacts(
         manifest=manifest,
         yaml_path=resolved_yaml_path,

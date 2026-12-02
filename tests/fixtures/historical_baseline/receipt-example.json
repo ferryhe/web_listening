@@ -1,0 +1,69 @@
+{
+  "import": {
+    "decision": "initialize_unused_scope",
+    "scope_id": 1,
+    "scope_fingerprint": "0161473d64682a9609a6058478bc075efddb90045efc1dcb8c752fa00db21d3b",
+    "run_id": 1,
+    "archive_sha256": "ec4704e3fb12e9f42ed58dc88c6de8451a15c58d847406f79670aa78dec88ce9",
+    "archive_source": "SOA-style directory sample, reduced for redistribution",
+    "coverage": {
+      "evidence": "The archived navigation enumerated both pages; the second page ends the directory.",
+      "expected_page_urls": [
+        "https://example.com/research/topics/artificial-intelligence-res-report-list/",
+        "https://example.com/research/topics/artificial-intelligence-res-report-list/?page=2"
+      ]
+    },
+    "imported_at": "2026-12-02T02:10:42.408058Z",
+    "pages": [
+      {
+        "original_url": "https://example.com/research/topics/artificial-intelligence-res-report-list/",
+        "observed_at": "2026-11-10T14:30:00Z",
+        "raw_sha256": "ce97dd35b29f4935b71ab6a472b407986d588ff32dbeef031f329932fd6bd99e",
+        "byte_count": 317,
+        "encoding": "utf-8",
+        "snapshot_id": 1
+      },
+      {
+        "original_url": "https://example.com/research/topics/artificial-intelligence-res-report-list/?page=2",
+        "observed_at": "2026-11-10T14:30:00Z",
+        "raw_sha256": "7aafc2f7ba90ab360c772e7b648910ece6e58596a989aa6bb22aa4d47656470e",
+        "byte_count": 415,
+        "encoding": "utf-8",
+        "snapshot_id": 2
+      }
+    ]
+  },
+  "comparison": {
+    "run_id": 2,
+    "new_url": "https://example.com/reports/ai-governance",
+    "snapshot": {
+      "origin": "governed_run",
+      "source_id": "soa-example",
+      "page_url": "https://example.com/research/topics/artificial-intelligence-res-report-list/",
+      "run_id": 2,
+      "snapshot_id": 3,
+      "attempt_id": "fe557e5aae408cce4e6ffec2838434759fad3531017f1397e0c5078384868326",
+      "observed_at": "2026-12-02T02:10:42.522086Z"
+    },
+    "prior_snapshot": {
+      "origin": "external_archive",
+      "source_id": "soa-example",
+      "page_url": "https://example.com/research/topics/artificial-intelligence-res-report-list/",
+      "run_id": 1,
+      "snapshot_id": 1,
+      "attempt_id": "5a589a6de7c662c581621934780d4aea9168e89cdc020fefc4220425cbb3960c",
+      "observed_at": "2026-11-10T14:30:00Z",
+      "original_url": "https://example.com/research/topics/artificial-intelligence-res-report-list/",
+      "raw_sha256": "ce97dd35b29f4935b71ab6a472b407986d588ff32dbeef031f329932fd6bd99e",
+      "byte_count": 317,
+      "encoding": "utf-8",
+      "archive_sha256": "ec4704e3fb12e9f42ed58dc88c6de8451a15c58d847406f79670aa78dec88ce9",
+      "archive_source": "SOA-style directory sample, reduced for redistribution",
+      "imported_at": "2026-12-02T02:10:42.408058Z"
+    }
+  },
+  "repeat": {
+    "run_id": 3,
+    "new_urls": []
+  }
+}

@@ -5,7 +5,7 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Protocol
+from typing import NoReturn, Optional, Protocol
 from urllib.parse import urlparse
 
 import typer
@@ -44,6 +44,7 @@ _SITE_SKILL_JSON_SCHEMAS = {
     "bootstrap-scope": ("job_delivery.v1", "scope.bootstrap"),
     "run-scope": ("job_delivery.v1", "scope.run"),
 }
+_HISTORICAL_BASELINE_COMMANDS = {"preview-historical-baseline", "import-historical-baseline"}
 _ACCESS_CONTRACT_COMMAND = "validate-access-contract"
 _ACQUISITION_CONTRACT_COMMAND = "validate-acquisition-contract"
 
@@ -77,6 +78,16 @@ def _emit_acquisition_contract_error(reason_code: str) -> None:
 
 
 def _parser_failure(command: str, message: str) -> dict[str, object]:
+    if command in _HISTORICAL_BASELINE_COMMANDS:
+        from web_listening.blocks.historical_baseline import RESULT_SCHEMA
+
+        return {
+            "schema_version": RESULT_SCHEMA,
+            "status": "rejected",
+            "target_requests": 0,
+            "new_discoveries": 0,
+            "diagnostics": [{"code": "parser.invalid", "field": ".", "url": None, "message": message}],
+        }
     schema, payload_key = _SITE_SKILL_JSON_SCHEMAS[command]
     if command in {"bootstrap-scope", "run-scope"}:
         return {
@@ -189,7 +200,7 @@ class _SiteSkillJsonGroup(TyperGroup):
         argv = list(sys.argv[1:] if args is None else args)
         command = next((arg for arg in argv if not arg.startswith("-")), "")
         json_requested = "--json" in argv
-        json_aware_command = command in _SITE_SKILL_JSON_SCHEMAS or command in {
+        json_aware_command = command in (_SITE_SKILL_JSON_SCHEMAS.keys() | _HISTORICAL_BASELINE_COMMANDS) or command in {
             _ACCESS_CONTRACT_COMMAND,
             _ACQUISITION_CONTRACT_COMMAND,
             "read-page",
@@ -318,6 +329,21 @@ def _emit_job(
         typer.echo(json.dumps(job.to_delivery_payload(), ensure_ascii=False, indent=2))
     else:
         _print_job_result(human_text=human_text)
+
+
+def _reject_historical_scope(exc: ValueError, *, job_type: str, json_output: bool) -> NoReturn:
+    from web_listening.models import Job
+
+    message = str(exc)
+    if json_output:
+        job = Job(
+            job_type=job_type, status="failed", stage="validating_scope",
+            stage_message=message, error=message, error_code="scope.stored_mismatch",
+        )
+        _stable_json(job.to_delivery_payload())
+    else:
+        typer.echo(message, err=True)
+    raise typer.Exit(code=1) from None
 
 
 @app.command("validate-access-contract")
@@ -1557,6 +1583,51 @@ def plan_scope(
     )
 
 
+def _emit_historical_baseline_result(result: dict, json_output: bool) -> None:
+    if json_output:
+        _stable_json(result)
+    elif result["status"] == "ready":
+        typer.echo(f"Verified {len(result['pages'])} archive pages. Archive SHA-256: {result['archive_sha256']}")
+    elif result["status"] in {"imported", "already_imported"}:
+        baseline = result["baseline"]
+        status = result["status"].replace("_", " ")
+        typer.echo(f"Historical baseline {status}. Scope {baseline['scope_id']}, run {baseline['run_id']}.")
+    else:
+        for item in result["diagnostics"]:
+            location = f" ({item['url']})" if item["url"] else ""
+            typer.echo(f"{item['field']}{location}: {item['message']}", err=True)
+    if result["status"] == "rejected":
+        raise typer.Exit(2)
+
+
+@app.command("preview-historical-baseline")
+def preview_historical_baseline_command(
+    scope_path: Path = typer.Option(..., "--scope-path", help="Approved monitor scope YAML."),
+    archive_path: Path = typer.Option(..., "--archive-path", help="Historical archive JSON descriptor."),
+    json_output: bool = typer.Option(False, "--json", help="Emit a JSON result."),
+):
+    """Verify local archived pages and coverage without opening the tracking database."""
+    from web_listening.blocks.historical_baseline import preview_historical_baseline
+
+    _emit_historical_baseline_result(
+        preview_historical_baseline(scope_path=scope_path, archive_path=archive_path), json_output
+    )
+
+
+@app.command("import-historical-baseline")
+def import_historical_baseline_command(
+    scope_path: Path = typer.Option(..., "--scope-path", help="Approved monitor scope YAML."),
+    archive_path: Path = typer.Option(..., "--archive-path", help="Historical archive JSON descriptor."),
+    json_output: bool = typer.Option(False, "--json", help="Emit a JSON import receipt."),
+):
+    """Initialize an unused scope from verified archived HTML without target requests."""
+    from web_listening.blocks.historical_baseline import import_historical_baseline
+
+    _emit_historical_baseline_result(
+        import_historical_baseline(scope_path=scope_path, archive_path=archive_path), json_output
+    )
+
+
 @app.command("bootstrap-scope")
 def bootstrap_scope(
     scope_path: str = typer.Option(
@@ -1717,6 +1788,7 @@ def run_scope(
     """Run an initialized monitor scope incrementally."""
     from web_listening.blocks.job_orchestration import persist_job_result
     from web_listening.blocks.staged_workflow import (
+        ArchiveRunDeliveryError,
         InitialAcquisitionRejected,
         prepare_scope_execution,
     )
@@ -1769,32 +1841,43 @@ def run_scope(
             ),
         )
         raise typer.Exit(code=1) from None
-    artifacts = staged_run_scope(
-        download_files=download_files,
-        report_path=report_path or None,
-        prepared=prepared,
-    )
-    plan = artifacts.plan
-    acquisition_result = acquisition_batch_result_from_scope_run(artifacts.result)
-    full_success = acquisition_result["full_success"] is True
-    job = persist_job_result(
-        job_type="scope.run",
-        scope_id=artifacts.result.scope_id or plan.scope_id,
-        run_id=artifacts.result.run_id,
-        produced_artifacts={
-            "scope_path": str(scope_path),
-            "report_path": str(artifacts.report_path),
-        },
-        accepted_at=started,
-        started_at=started,
-        finished_at=datetime.now(timezone.utc),
-        status="completed" if full_success else "failed",
-        error="" if full_success else "acquisition batch did not fully succeed",
-        error_code="" if full_success else "acquisition.not_full_success",
-        error_detail={} if full_success else {"counts": acquisition_result["counts"]},
-        acquisition_result=acquisition_result,
-        acquisition_result_v2=aggregate_batch_result_v2(acquisition_result),
-    )
+    artifacts = None
+    try:
+        artifacts = staged_run_scope(
+            download_files=download_files,
+            report_path=report_path or None,
+            prepared=prepared,
+        )
+        plan = artifacts.plan
+        acquisition_result = acquisition_batch_result_from_scope_run(artifacts.result)
+        full_success = acquisition_result["full_success"] is True
+        job = persist_job_result(
+            job_type="scope.run",
+            scope_id=artifacts.result.scope_id or plan.scope_id,
+            run_id=artifacts.result.run_id,
+            produced_artifacts={
+                "scope_path": str(scope_path),
+                "report_path": str(artifacts.report_path),
+            },
+            accepted_at=started,
+            started_at=started,
+            finished_at=datetime.now(timezone.utc),
+            status="completed" if full_success else "failed",
+            error="" if full_success else "acquisition batch did not fully succeed",
+            error_code="" if full_success else "acquisition.not_full_success",
+            error_detail={} if full_success else {"counts": acquisition_result["counts"]},
+            acquisition_result=acquisition_result,
+            acquisition_result_v2=aggregate_batch_result_v2(acquisition_result),
+        )
+    except Exception as exc:
+        if isinstance(exc, ArchiveRunDeliveryError):
+            failure = exc
+        elif artifacts is not None and getattr(artifacts, "archive_backed", False):
+            failure = artifacts.delivery_error(scope_path, "persisting_job", exc)
+        else:
+            raise
+        _emit_job(failure, json_output=json_output, human_text=str(failure))
+        raise typer.Exit(code=1) from None
     _emit_job(
         job,
         json_output=json_output,
@@ -1842,6 +1925,7 @@ def report_scope(
     """Export a tracking report for one monitor scope."""
     from web_listening.blocks.job_orchestration import persist_job_result
     from web_listening.blocks.monitor_scope_planner import load_monitor_scope_plan
+    from web_listening.blocks.scope_lookup import HistoricalScopeMismatchError
     from web_listening.blocks.staged_workflow import report_scope as staged_report_scope
 
     normalized_format = (output_format or "md").strip().lower()
@@ -1850,15 +1934,18 @@ def report_scope(
 
     plan = load_monitor_scope_plan(scope_path)
     started = datetime.now(timezone.utc)
-    artifacts = staged_report_scope(
-        scope_path=scope_path,
-        task_path=task_path or None,
-        run_id=run_id,
-        output_path=output or None,
-        output_format=normalized_format,
-        acquisition_profile_path=acquisition_profile_path or None,
-        capture_attempt_path=capture_attempt_path or None,
-    )
+    try:
+        artifacts = staged_report_scope(
+            scope_path=scope_path,
+            task_path=task_path or None,
+            run_id=run_id,
+            output_path=output or None,
+            output_format=normalized_format,
+            acquisition_profile_path=acquisition_profile_path or None,
+            capture_attempt_path=capture_attempt_path or None,
+        )
+    except HistoricalScopeMismatchError as exc:
+        _reject_historical_scope(exc, job_type="scope.report", json_output=json_output)
     acquisition_artifacts = {
         **(
             {"acquisition_profile_path": str(acquisition_profile_path)}
@@ -1966,21 +2053,25 @@ def export_manifest(
     """Export scope document manifest artifacts."""
     from web_listening.blocks.job_orchestration import persist_job_result
     from web_listening.blocks.monitor_scope_planner import load_monitor_scope_plan
+    from web_listening.blocks.scope_lookup import HistoricalScopeMismatchError
     from web_listening.blocks.staged_workflow import (
         export_manifest as staged_export_manifest,
     )
 
     plan = load_monitor_scope_plan(scope_path)
     started = datetime.now(timezone.utc)
-    artifacts = staged_export_manifest(
-        scope_path=scope_path,
-        run_id=run_id,
-        yaml_path=yaml_path or None,
-        report_path=report_path or None,
-        manifest_json_path=manifest_json_path or None,
-        acquisition_profile_path=acquisition_profile_path or None,
-        capture_attempt_path=capture_attempt_path or None,
-    )
+    try:
+        artifacts = staged_export_manifest(
+            scope_path=scope_path,
+            run_id=run_id,
+            yaml_path=yaml_path or None,
+            report_path=report_path or None,
+            manifest_json_path=manifest_json_path or None,
+            acquisition_profile_path=acquisition_profile_path or None,
+            capture_attempt_path=capture_attempt_path or None,
+        )
+    except HistoricalScopeMismatchError as exc:
+        _reject_historical_scope(exc, job_type="scope.manifest", json_output=json_output)
     acquisition_artifacts = {
         **(
             {"acquisition_profile_path": str(acquisition_profile_path)}

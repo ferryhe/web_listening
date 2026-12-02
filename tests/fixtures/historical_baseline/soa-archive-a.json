@@ -1,0 +1,19 @@
+{
+  "schema_version": "historical-baseline-archive.v1",
+  "scope_fingerprint": "54d290a2d6a34df5cc327b91fdd67d7c9c270540c674c17c1fe7efc3e2c73ba8",
+  "archive_source": "Project-authored factual projection of https://web.archive.org/web/20260713024916id_/https://www.soa.org/research/topics/artificial-intelligence-res-report-list/",
+  "coverage": {
+    "evidence": "This offline fixture represents one SOA directory page and a selected subset of its factual links.",
+    "expected_page_urls": [
+      "https://www.soa.org/research/topics/artificial-intelligence-res-report-list/"
+    ]
+  },
+  "pages": [
+    {
+      "original_url": "https://www.soa.org/research/topics/artificial-intelligence-res-report-list/",
+      "observed_at": "2026-07-13T02:49:16Z",
+      "path": "soa-a.html",
+      "sha256": "66c56612fc321591e6a961923144a1eb023e03d89b42a43f6545c02373c89538"
+    }
+  ]
+}

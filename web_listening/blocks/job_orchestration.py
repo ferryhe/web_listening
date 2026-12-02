@@ -298,6 +298,10 @@ def _execute_deferred_job(
     except ROLLBACK_REQUIRED_READ_ERRORS:
         raise
     except Exception as exc:
+        from web_listening.blocks.staged_workflow import ArchiveRunDeliveryError
+
+        if isinstance(exc, ArchiveRunDeliveryError):
+            raise
         persist_job_result(
             job_type=job_type,
             scope_id=scope_id,

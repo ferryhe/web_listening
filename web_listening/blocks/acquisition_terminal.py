@@ -7,6 +7,8 @@ from collections.abc import Iterable
 from html import unescape
 from urllib.parse import urlsplit
 
+from bs4 import BeautifulSoup
+
 
 DEFAULT_BLOCKED_MARKERS = (
     "access denied",
@@ -39,6 +41,18 @@ _NON_VISIBLE_HTML_RE = re.compile(
     flags=re.IGNORECASE | re.DOTALL,
 )
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_ERROR_STATUS = r"(?:http\s+)?(?:error\s+)?(?:404|410|5[0-9]{2})"
+_ERROR_CODE_TITLE = re.compile(rf"^{_ERROR_STATUS}(?:$|\s*[-|:\u2013\u2014]\s*\S)", re.IGNORECASE)
+_ERROR_HEADING = re.compile(
+    rf"^(?:{_ERROR_STATUS}\s*(?:[-:\u2013\u2014]\s*)?)?"
+    r"(?:page not found|not found|gone|internal server error|bad gateway|service unavailable|gateway timeout)"
+    r"[.!]?(?:$|\s+[-|:\u2013\u2014]\s+)",
+    re.IGNORECASE,
+)
+_MAINTENANCE_HEADING = re.compile(r"scheduled\s+maintenance[.!]?", re.IGNORECASE)
+_MAINTENANCE_TITLE = re.compile(
+    rf"^{_MAINTENANCE_HEADING.pattern}(?:$|\s*[-|:\u2013\u2014]\s*\S)", re.IGNORECASE,
+)
 
 
 def classify_html_capture(
@@ -57,7 +71,15 @@ def classify_html_capture(
         return "http_status_rejected"
     if _is_same_origin_block_redirect(requested_url, final_url):
         return "blocked_redirect"
+    return classify_html_body(
+        extracted_text=extracted_text, raw_text=raw_text, blocked_markers=blocked_markers,
+    )
 
+
+def classify_html_body(
+    *, extracted_text: str, raw_text: str = "", blocked_markers: Iterable[str] = (),
+) -> str:
+    """Identify blocked or empty HTML even when the original HTTP status is unknown."""
     visible_raw_text = unescape(
         _HTML_TAG_RE.sub(" ", _NON_VISIBLE_HTML_RE.sub(" ", raw_text))
     )
@@ -68,6 +90,23 @@ def classify_html_capture(
     if not extracted_text.strip():
         return "empty_content"
     return "accepted"
+
+
+def is_explicit_html_error_page(html: str | BeautifulSoup) -> bool:
+    """Identify a recognizable error template using the title and main heading."""
+    document = BeautifulSoup(html, "html.parser") if isinstance(html, str) else html
+    content = document.find("main") or document.body
+    heading = content.find("h1") if content else None
+    if not document.title or not heading:
+        return False
+    title = document.title.get_text(" ", strip=True)
+    main_heading = heading.get_text(" ", strip=True)
+    if _MAINTENANCE_HEADING.fullmatch(main_heading):
+        return bool(_MAINTENANCE_TITLE.match(title))
+    return bool(
+        _ERROR_HEADING.match(main_heading)
+        and (_ERROR_HEADING.match(title) or _ERROR_CODE_TITLE.match(title))
+    )
 
 
 def matches_blocked_marker(text: str, markers: Iterable[str]) -> bool:
@@ -109,6 +148,8 @@ def _origin(parsed) -> tuple[str, str, int | None]:
 
 __all__ = [
     "DEFAULT_BLOCKED_MARKERS",
+    "classify_html_body",
     "classify_html_capture",
+    "is_explicit_html_error_page",
     "matches_blocked_marker",
 ]

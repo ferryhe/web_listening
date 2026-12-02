@@ -440,7 +440,18 @@ def test_staged_bootstrap_target_conversion_failure_precedes_gateway_constructio
         )
 
 
-def test_governed_run_authority_failure_happens_before_storage(monkeypatch):
+def _guard_against_storage(monkeypatch, tmp_path):
+    db = tmp_path / "initialized.db"
+    staged_workflow.Storage(db).close()
+    monkeypatch.setattr(staged_workflow.settings, "db_path", db)
+
+    def unexpected_storage(*args, **kwargs):
+        pytest.fail("Storage was reached")
+
+    monkeypatch.setattr(staged_workflow, "Storage", unexpected_storage)
+
+
+def test_governed_run_authority_failure_happens_before_storage(monkeypatch, tmp_path):
     plan = MonitorScopePlan(
         "scope",
         "demo",
@@ -470,13 +481,7 @@ def test_governed_run_authority_failure_happens_before_storage(monkeypatch):
         "_compile_acquisition_gateway",
         lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("authority rejected")),
     )
-    monkeypatch.setattr(
-        staged_workflow,
-        "Storage",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            AssertionError("storage constructed")
-        ),
-    )
+    _guard_against_storage(monkeypatch, tmp_path)
 
     with pytest.raises(ValueError, match="authority rejected"):
         staged_workflow.run_scope(scope_path="dummy")
@@ -490,13 +495,7 @@ def test_formal_scope_execution_requires_governed_authority_before_storage(
 ):
     plan = _monitor_plan()
     monkeypatch.setattr(staged_workflow, "load_monitor_scope_plan", lambda _: plan)
-    monkeypatch.setattr(
-        staged_workflow,
-        "Storage",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            AssertionError("storage constructed")
-        ),
-    )
+    _guard_against_storage(monkeypatch, tmp_path)
     monkeypatch.setattr(
         staged_workflow,
         "run_bootstrap",

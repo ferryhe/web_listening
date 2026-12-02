@@ -285,6 +285,18 @@ def load_monitor_scope_plan(
         raise ValueError(
             "monitor_scope.selection_summary keys must be strings and values must be non-negative integers"
         )
+    raw_scope_id = payload.get("scope_id")
+    scope_id_error = "monitor_scope.scope_id must be a positive integer or blank"
+    if strict_limits and raw_scope_id is not None and type(raw_scope_id) not in (int, str):
+        raise ValueError(scope_id_error)
+    try:
+        scope_id = int(raw_scope_id) if raw_scope_id is not None and str(raw_scope_id).strip() else None
+    except ValueError as exc:
+        if strict_limits:
+            raise ValueError(scope_id_error) from exc
+        raise
+    if strict_limits and scope_id is not None and scope_id <= 0:
+        raise ValueError(scope_id_error)
     return MonitorScopePlan(
         scope_fingerprint=str(payload.get("scope_fingerprint", "")).strip()
         or compute_scope_fingerprint(
@@ -309,7 +321,7 @@ def load_monitor_scope_plan(
         file_scope_mode=str(payload.get("file_scope_mode", "site_root")).strip() or "site_root",
         allowed_page_prefixes=[_normalize_prefix(value) for value in _as_string_list(payload.get("allowed_page_prefixes"))],
         allowed_file_prefixes=[_normalize_prefix(value) for value in _as_string_list(payload.get("allowed_file_prefixes"))],
-        scope_id=int(payload["scope_id"]) if payload.get("scope_id") is not None and str(payload.get("scope_id")).strip() != "" else None,
+        scope_id=scope_id,
         selected_focus_prefixes=[_normalize_prefix(value) for value in _as_string_list(payload.get("selected_focus_prefixes"))],
         excluded_page_prefixes=[_normalize_prefix(value) for value in _as_string_list(payload.get("excluded_page_prefixes"))],
         deferred_page_prefixes=[_normalize_prefix(value) for value in _as_string_list(payload.get("deferred_page_prefixes"))],

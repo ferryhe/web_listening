@@ -12,8 +12,16 @@ import yaml
 from web_listening.blocks.acquisition_evidence import acquisition_artifact_rows, load_acquisition_evidence, persisted_acquisition_evidence
 from web_listening.blocks.monitor_scope_planner import MonitorScopePlan, load_monitor_scope_plan
 from web_listening.blocks.monitor_task import DEFAULT_CHANGE_SEVERITY_RULES, load_monitor_task
-from web_listening.blocks.scope_lookup import find_scope_for_plan
+from web_listening.blocks.scope_lookup import find_scope_for_plan, historical_baseline_for_plan
 from web_listening.blocks.storage import Storage
+from web_listening.blocks.tree_crawler import (
+    ArchiveFileChanges,
+    archive_absence_basis,
+    archive_file_changes,
+    archive_pagination_note,
+    file_observation_document,
+    is_comparable_archive_snapshot,
+)
 from web_listening.models import CrawlRun, CrawlScope, FileObservation, PageSnapshot, Site, TrackedFile, TrackedPage
 
 
@@ -104,13 +112,16 @@ def _build_page_change_bundles(
     storage: Storage,
     scope_id: int,
     run_id: int,
+    comparable_parents: set[tuple[int, int]] | None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     tracked_pages = storage.list_tracked_pages(scope_id)
     current_snapshots = {snapshot.page_id: snapshot for snapshot in storage.list_page_snapshots_for_run(scope_id, run_id)}
     scope_snapshots = storage.list_scope_page_snapshots(scope_id)
     previous_snapshot_by_page: dict[int, PageSnapshot] = {}
     for snapshot in scope_snapshots:
-        if snapshot.run_id >= run_id:
+        if snapshot.run_id >= run_id or (
+            comparable_parents is not None and (snapshot.run_id, snapshot.page_id) not in comparable_parents
+        ):
             continue
         previous_snapshot_by_page[snapshot.page_id] = snapshot
     new_pages: list[dict[str, Any]] = []
@@ -119,7 +130,13 @@ def _build_page_change_bundles(
 
     for tracked_page in tracked_pages:
         snapshot = current_snapshots.get(tracked_page.id)
-        if tracked_page.first_seen_run_id == run_id and snapshot is not None:
+        previous_snapshot = previous_snapshot_by_page.get(tracked_page.id)
+        first_comparison = tracked_page.first_seen_run_id == run_id
+        if comparable_parents is not None:
+            if snapshot is not None and (run_id, tracked_page.id) not in comparable_parents:
+                continue
+            first_comparison = previous_snapshot is None
+        if first_comparison and snapshot is not None:
             new_pages.append(
                 {
                     "url": tracked_page.canonical_url,
@@ -130,8 +147,7 @@ def _build_page_change_bundles(
                 }
             )
             continue
-        if tracked_page.last_seen_run_id == run_id and snapshot is not None:
-            previous_snapshot = previous_snapshot_by_page.get(tracked_page.id or 0)
+        if snapshot is not None and (comparable_parents is not None or tracked_page.last_seen_run_id == run_id):
             if previous_snapshot is not None and previous_snapshot.content_hash != snapshot.content_hash:
                 changed_pages.append(
                     {
@@ -143,7 +159,11 @@ def _build_page_change_bundles(
                         "previous_content_hash": previous_snapshot.content_hash,
                     }
                 )
-        if tracked_page.last_seen_run_id and tracked_page.last_seen_run_id < run_id and (tracked_page.miss_count > 0 or not tracked_page.is_active):
+        if (
+            tracked_page.last_seen_run_id and tracked_page.last_seen_run_id < run_id
+            and (tracked_page.miss_count > 0 or not tracked_page.is_active)
+            and (comparable_parents is None or previous_snapshot is not None)
+        ):
             missing_pages.append(
                 {
                     "url": tracked_page.canonical_url,
@@ -174,7 +194,9 @@ def _build_file_change_bundles(
     missing_files: list[dict[str, Any]] = []
 
     for tracked_file in tracked_files:
-        run_observations = [item for item in observations_by_file.get(tracked_file.id or 0, []) if item.run_id == run_id]
+        file_observations = observations_by_file.get(tracked_file.id or 0, [])
+        run_observations = [item for item in file_observations if item.run_id == run_id]
+        previous_observations = [item for item in file_observations if item.run_id < run_id]
         current_observation = run_observations[-1] if run_observations else None
         current_document = documents_by_id.get(current_observation.document_id) if current_observation and current_observation.document_id else None
         if current_document is None and current_observation and current_observation.document_id:
@@ -205,8 +227,7 @@ def _build_file_change_bundles(
         if tracked_file.first_seen_run_id == run_id and current_observation is not None:
             new_files.append(current_row)
             continue
-        if tracked_file.last_seen_run_id == run_id and current_observation is not None:
-            previous_observations = [item for item in observations_by_file.get(tracked_file.id or 0, []) if item.run_id < run_id]
+        if current_observation is not None and tracked_file.last_seen_run_id == run_id:
             previous_observation = previous_observations[-1] if previous_observations else None
             previous_sha = ""
             if previous_observation and previous_observation.document_id:
@@ -219,7 +240,10 @@ def _build_file_change_bundles(
                         "previous_sha256": previous_sha,
                     }
                 )
-        if tracked_file.last_seen_run_id and tracked_file.last_seen_run_id < run_id and (tracked_file.miss_count > 0 or not tracked_file.is_active):
+        if (
+            tracked_file.last_seen_run_id and tracked_file.last_seen_run_id < run_id
+            and (tracked_file.miss_count > 0 or not tracked_file.is_active)
+        ):
             missing_files.append(
                 {
                     "url": tracked_file.canonical_url,
@@ -230,6 +254,42 @@ def _build_file_change_bundles(
             )
 
     return sorted(new_files, key=lambda item: item["url"]), sorted(changed_files, key=lambda item: item["url"]), sorted(missing_files, key=lambda item: item["url"])
+
+
+def _build_archive_file_change_bundles(
+    storage: Storage,
+    changes: ArchiveFileChanges,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    def row(url: str, parent: PageSnapshot, observation: FileObservation | None) -> dict[str, Any]:
+        document = (
+            file_observation_document(storage, observation, storage.get_document(observation.document_id))
+            if observation and observation.document_id else None
+        )
+        return {
+            "url": url,
+            "file_id": observation.file_id if observation else 0,
+            "sha256": document.sha256 if document else "",
+            "document_id": document.id if document else 0,
+            "page_url": parent.final_url,
+            "preferred_display_path": document.preferred_display_path if document else (
+                observation.tracked_local_path if observation else ""
+            ),
+            "title": document.title if document else "",
+            "download_url": observation.download_url if observation else "",
+            "doc_type": document.doc_type if document else "",
+            "content_type": document.content_type if document else "",
+        }
+
+    new = [row(url, parent, observation) for url, (parent, observation) in sorted(changes.new.items())]
+    changed = [
+        {**row(url, parent, observation), "previous_sha256": previous_sha}
+        for url, (parent, observation, previous_sha) in sorted(changes.changed.items())
+    ]
+    missing = [
+        {**row(url, parent, observation), "last_seen_run_id": parent.run_id, "miss_count": 1}
+        for url, (parent, observation) in sorted(changes.missing.items())
+    ]
+    return new, changed, missing
 
 
 def _string_values(item: dict[str, Any]) -> list[str]:
@@ -521,12 +581,36 @@ def build_tracking_report(
             f"Crawl run `{resolved_run_id}` belongs to scope `{run.scope_id}`, not monitor scope `{scope.id}`."
         )
 
+    receipt = historical_baseline_for_plan(storage, plan, scope)
     task = load_monitor_task(task_path) if task_path is not None else None
     if task is not None and task.site_url.rstrip("/") != plan.seed_url.rstrip("/"):
         raise ValueError(
             f"Monitor task site_url `{task.site_url}` does not match monitor scope seed_url `{plan.seed_url}`."
         )
     documents = storage.list_scope_documents(scope.id, run_id=resolved_run_id)
+    comparable_parents = None
+    archive_changes = None
+    coverage_note = ""
+    if receipt and receipt["run_id"] <= resolved_run_id:
+        scope_snapshots = storage.list_scope_page_snapshots(scope.id)
+        archived_pages = {snapshot.page_id for snapshot in scope_snapshots if snapshot.run_id == receipt["run_id"]}
+        comparable_snapshots = [
+            snapshot for snapshot in scope_snapshots
+            if snapshot.run_id <= resolved_run_id and is_comparable_archive_snapshot(snapshot)
+        ]
+        comparable_parents = {(snapshot.run_id, snapshot.page_id) for snapshot in comparable_snapshots}
+        current = [snapshot for snapshot in comparable_snapshots if snapshot.run_id == resolved_run_id]
+        coverage_note = archive_pagination_note(current)
+        prior = [snapshot for snapshot in comparable_snapshots if snapshot.run_id < resolved_run_id]
+        absence_basis = archive_absence_basis(scope, current, prior, archived_pages)
+        archive_changes = archive_file_changes(storage, scope, current, prior, absence_basis)
+        observed_documents = {}
+        for observation in storage.list_file_observations(scope.id, run_id=resolved_run_id):
+            if observation.document_id and (observation.run_id, observation.page_id) in comparable_parents:
+                document = file_observation_document(storage, observation, storage.get_document(observation.document_id))
+                if document:
+                    observed_documents[document.id] = document
+        documents = [observed_documents[document.id] for document in documents if document.id in observed_documents]
     document_rows = [
         {
             "document_id": document.id or 0,
@@ -544,8 +628,15 @@ def build_tracking_report(
         for document in documents
     ]
     documents_by_id = {row["document_id"]: row for row in document_rows}
-    new_pages, changed_pages, missing_pages = _build_page_change_bundles(storage, scope.id, resolved_run_id)
-    new_files, changed_files, missing_files = _build_file_change_bundles(storage, scope.id, resolved_run_id, documents_by_id)
+    new_pages, changed_pages, missing_pages = (
+        ([], [], []) if run.run_type == "historical_baseline"
+        else _build_page_change_bundles(storage, scope.id, resolved_run_id, comparable_parents)
+    )
+    new_files, changed_files, missing_files = (
+        _build_archive_file_change_bundles(storage, archive_changes)
+        if archive_changes is not None
+        else _build_file_change_bundles(storage, scope.id, resolved_run_id, documents_by_id)
+    )
     priority_summary, review_queue = _build_priority_summary(
         task=task,
         new_pages=new_pages,
@@ -563,6 +654,8 @@ def build_tracking_report(
 
     goal = task.goal if task is not None else plan.business_goal
     notes = list(plan.notes)
+    if coverage_note:
+        notes.append(coverage_note)
     if task is not None:
         notes.extend(task.notes)
     acquisition_evidence = persisted_acquisition_evidence(

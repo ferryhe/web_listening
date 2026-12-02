@@ -4,7 +4,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from web_listening.blocks.job_orchestration import resolve_scope_plan_path
-from web_listening.blocks.monitor_scope_planner import MonitorScopePlan, compute_scope_fingerprint
+from web_listening.blocks.monitor_scope_planner import (
+    MonitorScopePlan,
+    compute_scope_fingerprint,
+    compute_semantic_scope_fingerprint,
+)
 from web_listening.blocks.storage import Storage
 from web_listening.models import CrawlScope, Site, SiteSnapshot
 
@@ -57,6 +61,27 @@ def resolve_scope_path_or_raise(storage: Storage, scope_id: int, *, data_dir: st
         raise LookupError(str(exc)) from exc
 
 
+class HistoricalScopeMismatchError(ValueError):
+    """The supplied plan does not own the archive-backed history."""
+
+
+def historical_baseline_for_plan(storage: Storage, plan: MonitorScopePlan, scope: CrawlScope) -> dict | None:
+    receipt = storage.get_historical_baseline(scope.id) if scope.id is not None else None
+    if receipt and (
+        receipt["scope_fingerprint"] != compute_semantic_scope_fingerprint(plan)
+        or plan.scope_fingerprint != _scope_fingerprint(scope)
+    ):
+        raise HistoricalScopeMismatchError(
+            "This scope differs from its imported historical baseline. "
+            "Use the approved scope from the archive import."
+        )
+    return receipt
+
+
+class ScopeNotFoundError(ValueError):
+    """No stored scope matches an unbound plan."""
+
+
 def find_scope_for_plan(storage: Storage, plan: MonitorScopePlan) -> tuple[Site, CrawlScope]:
     """Return the (Site, CrawlScope) pair that matches the given monitor scope plan."""
     if plan.scope_id is not None:
@@ -94,4 +119,4 @@ def find_scope_for_plan(storage: Storage, plan: MonitorScopePlan) -> tuple[Site,
                 and scope.fetch_mode == plan.fetch_mode
             ):
                 return site, scope
-    raise ValueError(f"Could not find a stored crawl scope matching monitor scope for `{plan.site_key}`.")
+    raise ScopeNotFoundError(f"Could not find a stored crawl scope matching monitor scope for `{plan.site_key}`.")

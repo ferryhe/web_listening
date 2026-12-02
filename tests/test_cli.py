@@ -1,6 +1,7 @@
 import json
 import sys
 from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2660,6 +2661,12 @@ selected_sections:
     manifest_payload = json.loads(written_json[0].read_text(encoding="utf-8"))
     assert manifest_payload["schema_version"] == "web-listening-manifest.v1"
     assert manifest_payload["artifact_root"] == ".."
+    report_hash = sha256(written_md[0].read_bytes()).hexdigest()
+    assert {row["kind"]: row["sha256"] for row in manifest_payload["artifacts"]["compatibility_exports"]} == {
+        "document_manifest_yaml": sha256(written_yaml[0].read_bytes()).hexdigest(),
+        "document_manifest_markdown": report_hash,
+    }
+    assert [row["sha256"] for row in manifest_payload["artifacts"]["reports"]] == [report_hash]
     assert manifest_payload["run"]["output_paths"][0].startswith("manifests/")
     assert manifest_payload["run"]["output_paths"][1].startswith("plans/")
     assert manifest_payload["downloaded_assets"][0]["tracked_path"].endswith(

@@ -9,6 +9,7 @@ import re
 import secrets
 import threading
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import wraps
@@ -104,9 +105,30 @@ class _ExecutionCreatedDirectoryOwnership:
     descriptor: int
 
 
+def _open_read_only_database(db_path: Path) -> sqlite3.Connection:
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    return sqlite3.connect(uri, uri=True, check_same_thread=False)
+
+
+def _has_historical_baselines(conn: sqlite3.Connection) -> bool:
+    # Older tracking databases do not have the receipt table yet.
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'historical_baseline_imports'"
+    ).fetchone()
+    return table is not None and conn.execute(
+        "SELECT 1 FROM historical_baseline_imports LIMIT 1"
+    ).fetchone() is not None
+
+
+def probe_historical_baselines(db_path: Path) -> bool:
+    """Check for any committed archive receipt without constructing execution storage."""
+    with closing(_open_read_only_database(db_path)) as conn:
+        return _has_historical_baselines(conn)
+
+
 @_serialize_public_storage_operations
 class Storage:
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path, *, read_only: bool = False):
         self.db_path = Path(db_path)
         self._execution_transaction_depth = 0
         self._execution_transaction_owner: int | None = None
@@ -116,10 +138,14 @@ class Storage:
             _ExecutionCreatedDirectoryOwnership
         ] = []
         self._execution_cleanup_lock = _EXECUTION_ARTIFACT_CLEANUP_LOCK
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        if read_only:
+            self.conn = _open_read_only_database(self.db_path)
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
-        self.create_tables()
+        if not read_only:
+            self.create_tables()
 
     @property
     def execution_transaction_active(self) -> bool:
@@ -1823,6 +1849,15 @@ class Storage:
                 FOREIGN KEY (run_id) REFERENCES crawl_runs(id)
             );
 
+            CREATE TABLE IF NOT EXISTS historical_baseline_imports (
+                scope_id INTEGER PRIMARY KEY REFERENCES crawl_scopes(id),
+                run_id INTEGER UNIQUE NOT NULL REFERENCES crawl_runs(id),
+                receipt_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS historical_baseline_pages (
+                snapshot_id INTEGER PRIMARY KEY REFERENCES page_snapshots(id),
+                original_bytes BLOB NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS page_edges (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 scope_id INTEGER NOT NULL,
@@ -3099,6 +3134,12 @@ class Storage:
         ).fetchone()
         return self._row_to_page_snapshot(row)
 
+    def get_page_snapshot(self, snapshot_id: int) -> Optional[PageSnapshot]:
+        row = self.conn.execute(
+            "SELECT * FROM page_snapshots WHERE id = ?", (snapshot_id,)
+        ).fetchone()
+        return self._row_to_page_snapshot(row) if row is not None else None
+
     def list_page_snapshots(self, page_id: int) -> List[PageSnapshot]:
         rows = self.conn.execute(
             "SELECT * FROM page_snapshots WHERE page_id = ? ORDER BY captured_at DESC",
@@ -3142,6 +3183,44 @@ class Storage:
             status_code=row["status_code"],
             links=json.loads(row["links"] or "[]"),
             directory_entries=json.loads(row["directory_entries"] or "null"),
+        )
+
+    def scope_has_crawl_history(self, scope_id: int) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM crawl_runs WHERE scope_id = ? "
+            "UNION ALL SELECT 1 FROM tracked_pages WHERE scope_id = ? "
+            "UNION ALL SELECT 1 FROM tracked_files WHERE scope_id = ? LIMIT 1",
+            (scope_id, scope_id, scope_id),
+        ).fetchone()
+        return row is not None
+
+    def has_historical_baselines(self) -> bool:
+        return _has_historical_baselines(self.conn)
+
+    def get_historical_baseline(self, scope_id: int) -> dict | None:
+        row = self.conn.execute(
+            "SELECT receipt_json FROM historical_baseline_imports WHERE scope_id = ?",
+            (scope_id,),
+        ).fetchone()
+        return json.loads(row["receipt_json"]) if row else None
+
+    def get_historical_page_bytes(self, snapshot_id: int) -> bytes | None:
+        row = self.conn.execute(
+            "SELECT original_bytes FROM historical_baseline_pages WHERE snapshot_id = ?",
+            (snapshot_id,),
+        ).fetchone()
+        return row["original_bytes"] if row else None
+
+    def save_historical_baseline(self, receipt: dict, originals: dict[int, bytes]) -> None:
+        if not self.execution_transaction_owned_by_current_thread:
+            raise RuntimeError("historical baseline writes require an execution transaction")
+        self.conn.execute(
+            "INSERT INTO historical_baseline_imports (scope_id, run_id, receipt_json) VALUES (?, ?, ?)",
+            (receipt["scope_id"], receipt["run_id"], json.dumps(receipt, ensure_ascii=False)),
+        )
+        self.conn.executemany(
+            "INSERT INTO historical_baseline_pages (snapshot_id, original_bytes) VALUES (?, ?)",
+            originals.items(),
         )
 
     def add_page_edge(self, edge: PageEdge) -> PageEdge:

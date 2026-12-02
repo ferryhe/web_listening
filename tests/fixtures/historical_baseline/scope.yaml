@@ -1,0 +1,15 @@
+site_key: soa-example
+display_name: SOA-style example
+catalog: demo
+selection_review_status: approved
+selection_mode: manual
+seed_url: https://example.com/research/topics/artificial-intelligence-res-report-list/
+homepage_url: https://example.com/
+fetch_mode: http
+allowed_page_prefixes:
+  - /research/topics/artificial-intelligence-res-report-list/
+allowed_file_prefixes:
+  - /reports/
+max_depth: 1
+max_pages: 2
+max_files: 1

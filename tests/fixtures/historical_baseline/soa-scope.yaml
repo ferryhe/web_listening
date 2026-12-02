@@ -1,0 +1,15 @@
+site_key: soa
+display_name: SOA directory replay
+catalog: demo
+selection_review_status: approved
+selection_mode: manual
+seed_url: https://www.soa.org/research/topics/artificial-intelligence-res-report-list/
+homepage_url: https://www.soa.org/
+fetch_mode: http
+allowed_page_prefixes:
+  - /research/topics/artificial-intelligence-res-report-list/
+allowed_file_prefixes:
+  - /resources/research-reports/
+max_depth: 1
+max_pages: 1
+max_files: 1

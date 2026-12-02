@@ -20,15 +20,23 @@ from web_listening.blocks.diff import (
     compute_diff,
     extract_page_links,
     find_document_links,
-    find_new_links,
 )
 from web_listening.blocks.monitor_scope_planner import load_monitor_scope_plan
-from web_listening.blocks.scope_lookup import find_scope_for_plan
+from web_listening.blocks.scope_lookup import find_scope_for_plan, historical_baseline_for_plan
 from web_listening.blocks.section_discovery import render_yaml
 from web_listening.blocks.storage import Storage
+from web_listening.blocks.tree_crawler import (
+    archive_absence_basis,
+    archive_pagination_note,
+    canonicalize_tracked_url,
+    directory_file_url,
+    file_observation_document,
+    is_comparable_archive_snapshot,
+)
 from web_listening.config import settings
 from web_listening.models import (
     CrawlRun,
+    CrawlScope,
     DirectoryEntry,
     Document,
     FileObservation,
@@ -112,7 +120,9 @@ def _portable_acquisition_evidence(evidence: dict | None, *, artifact_base: Path
     return payload
 
 
-def _sha256_file(path: str | Path | None) -> str | None:
+def _artifact_sha256(path: str | Path | None, rendered: bytes | None) -> str | None:
+    if rendered is not None:
+        return hashlib.sha256(rendered).hexdigest()
     if path is None:
         return None
     candidate = Path(path)
@@ -176,8 +186,10 @@ def _file_observation_item(
     input_paths: list[str],
     extraction_method: str | None,
     generated_text: str,
+    directory_url: str | None = None,
 ) -> dict:
-    file_url = observation.download_url or observation.discovered_url
+    resolved_url = observation.download_url or observation.discovered_url
+    file_url = directory_url or resolved_url
     return {
         "item_id": _item_id(observation.scope_id, file_url, f"file-observation-{observation.id or 0}"),
         "item_type": "file_link",
@@ -201,51 +213,76 @@ def _file_observation_item(
             "doc_type": document.doc_type if document else None,
             "page_url": page_url,
             "file_observation_id": observation.id or 0,
+            **({"download_url": resolved_url} if file_url != resolved_url else {}),
         },
     }
 
 
-def _observation_document(
-    storage: Storage, observation: FileObservation, document: Document | None
-) -> Document | None:
-    """Recover a run's file body from its existing immutable capture and blob index."""
-    if document is None:
+def _page_snapshot_observation(snapshot: PageSnapshot, source_id: str) -> dict:
+    archive = snapshot.metadata_json.get("historical_baseline")
+    return {
+        "origin": "external_archive" if archive else "governed_run",
+        "source_id": source_id,
+        "page_url": snapshot.final_url,
+        "run_id": snapshot.run_id,
+        "snapshot_id": snapshot.id,
+        "attempt_id": snapshot.attempt_id,
+        "observed_at": _utc_iso(snapshot.captured_at),
+        **(archive or {}),
+    }
+
+
+def _archive_inventory_observation(snapshots: list[PageSnapshot], source_id: str) -> dict | None:
+    if not snapshots or any(not is_comparable_archive_snapshot(snapshot) for snapshot in snapshots):
         return None
-    attempt = (
-        storage.get_acquisition_attempt(observation.attempt_id)
-        if observation.attempt_id
-        else None
-    )
-    capture = (
-        json.loads(attempt.canonical_json).get("result")
-        if attempt and attempt.canonical_json
-        else None
-    )
-    content = (capture or {}).get("content") or {}
-    digest = content.get("sha256")
-    if not digest:
-        # Legacy rows may have lost their original body through add_document's
-        # same-URL update. Preserve the URL, but never substitute a later body.
-        if any(
-            o.run_id > observation.run_id and o.document_id == observation.document_id
-            for o in storage.list_file_observations(observation.scope_id)
-        ):
-            return None
-        return document
-    blob = storage.get_blob(digest)
-    if blob is None:
-        return document if document.sha256 == digest else None
-    return document.model_copy(
-        update={
-            "title": content.get("metadata", {}).get("title") or "",
-            "sha256": digest,
-            "local_path": blob["canonical_path"],
-            "tracked_local_path": observation.tracked_local_path,
-            "content_type": content.get("media_type") or blob["content_type"],
-            "file_size": blob["file_size"],
-            "downloaded_at": attempt.finished_at,
-        }
-    )
+    reference = min(snapshots, key=lambda snapshot: snapshot.id or 0)
+    archive = reference.metadata_json["historical_baseline"]
+    last_observed = max((s.captured_at for s in snapshots if s.captured_at is not None), default=None)
+    return {
+        "origin": "external_archive",
+        "comparison_role": "archive_inventory",
+        "source_id": source_id,
+        "run_id": reference.run_id,
+        "snapshot_id": None,
+        "snapshot_ids": sorted(s.id for s in snapshots if s.id is not None),
+        "observed_at": _utc_iso(last_observed),
+        "archive_source": archive["archive_source"],
+        "archive_sha256": archive["archive_sha256"],
+    }
+
+
+def _add_historical_snapshot_comparison(
+    metadata: dict,
+    snapshot: PageSnapshot,
+    prior: PageSnapshot | None,
+    source_id: str,
+    archive_inventory: dict | None = None,
+) -> None:
+    if snapshot.metadata_json.get("historical_baseline") or (
+        prior and prior.metadata_json.get("historical_baseline")
+    ):
+        metadata["snapshot"] = _page_snapshot_observation(snapshot, source_id)
+        metadata["prior_snapshot"] = _page_snapshot_observation(prior, source_id) if prior else None
+    elif prior is None and archive_inventory is not None:
+        metadata["snapshot"] = _page_snapshot_observation(snapshot, source_id)
+        metadata["prior_snapshot_id"] = None
+        metadata["prior_snapshot"] = archive_inventory
+
+
+def _link_identity(url: str, archive_backed: bool) -> str:
+    return (canonicalize_tracked_url(url) or url) if archive_backed else url
+
+
+def _links_by_identity(snapshot: PageSnapshot, archive_backed: bool) -> dict[str, str]:
+    if not archive_backed:
+        return {url: url for url in snapshot.links}
+    documents = set(find_document_links(snapshot.links))
+    result: dict[str, str] = {}
+    for url in sorted(snapshot.links):
+        identity = _link_identity(url, archive_backed=True)
+        if identity not in result or url == identity:
+            result[identity] = identity if url in documents else url
+    return result
 
 
 def _page_link_items(
@@ -254,6 +291,10 @@ def _page_link_items(
     run: CrawlRun,
     snapshots: list[PageSnapshot],
     history: list[PageSnapshot],
+    previous: dict[int, PageSnapshot],
+    absence_basis: dict[int, PageSnapshot],
+    archive_backed: bool,
+    archive_inventory: dict | None,
     pages: dict[int, TrackedPage],
     source_id: str,
     input_paths: list[str],
@@ -265,13 +306,11 @@ def _page_link_items(
     unvisited page (budget, failure, or partial crawl) cannot establish removal.
     Discovery alone is not evidence that the linked body's content changed.
     """
-    previous = {}
-    for snapshot in sorted(history, key=lambda s: (s.run_id, s.id or 0)):
-        previous[snapshot.page_id] = snapshot
     current = {s.page_id: s for s in snapshots}
-    prior_links = sorted({link for s in history for link in s.links})
-    current_links = sorted({link for s in snapshots for link in s.links})
-    new_links = set(find_new_links(prior_links, current_links))
+    prior_links = {_link_identity(url, archive_backed) for snapshot in history for url in snapshot.links}
+    links_by_snapshot = {snapshot.id: _links_by_identity(snapshot, archive_backed) for snapshot in snapshots}
+    current_links = set().union(*links_by_snapshot.values())
+    new_links = current_links - prior_links
     changed_targets = {
         pages[page_id].canonical_url
         for page_id, snapshot in current.items()
@@ -281,21 +320,26 @@ def _page_link_items(
     }
     result = {}
     for snapshot in snapshots:
-        prior = previous.get(snapshot.page_id)
         page = pages.get(snapshot.page_id)
         page_url = page.canonical_url if page else snapshot.final_url
-        missing = find_new_links(current_links, prior.links) if prior else []
-        for url in sorted(set(snapshot.links) | set(missing)):
+        absence_snapshot = absence_basis.get(snapshot.page_id)
+        absent_links = _links_by_identity(absence_snapshot, archive_backed) if absence_snapshot else {}
+        missing = absent_links.keys() - current_links
+        observed_links = links_by_snapshot[snapshot.id]
+        for identity in sorted(observed_links.keys() | missing):
+            is_missing = identity in missing
+            url = absent_links[identity] if is_missing else observed_links[identity]
+            prior = absence_snapshot if is_missing else previous.get(snapshot.page_id)
             state = (
                 "missing"
-                if url in missing
+                if is_missing
                 else (
                     "existing"
                     if not history
                     else (
                         "new"
-                        if url in new_links
-                        else "changed" if url in changed_targets else "existing"
+                        if identity in new_links
+                        else "changed" if identity in changed_targets else "existing"
                     )
                 )
             )
@@ -305,7 +349,7 @@ def _page_link_items(
                 else None
             )
             item = {
-                "item_id": _item_id(scope_id, url, url),
+                "item_id": _item_id(scope_id, identity, identity),
                 "item_type": "file_link" if find_document_links([url]) else "page_link",
                 "url": url,
                 "title": None,
@@ -332,6 +376,10 @@ def _page_link_items(
                     "prior_snapshot_id": prior.id if prior else None,
                 },
             }
+            _add_historical_snapshot_comparison(
+                item["metadata"], snapshot, prior, source_id,
+                archive_inventory if state == "new" else None,
+            )
             # Multiple referring pages still deliver one stable URL item.
             result.setdefault(item["item_id"], item)
     return sorted(result.values(), key=lambda item: item["url"])
@@ -658,13 +706,21 @@ def build_scope_document_manifest(
     if run.scope_id != scope.id:
         raise ValueError("Requested run does not belong to this scope")
 
+    receipt = historical_baseline_for_plan(storage, plan, scope)
     documents = storage.list_scope_documents(
         scope.id, run_id=resolved_run_id, include_legacy_fallback=False
     )
     documents_by_id = {document.id: document for document in documents}
     document_rows = []
-    for observation in storage.list_file_observations(scope.id, run_id=resolved_run_id):
-        document = _observation_document(storage, observation, documents_by_id.get(observation.document_id))
+    observations = storage.list_file_observations(scope.id, run_id=resolved_run_id)
+    if receipt and receipt["run_id"] <= resolved_run_id:
+        comparable_pages = {
+            snapshot.page_id for snapshot in storage.list_page_snapshots_for_run(scope.id, resolved_run_id)
+            if is_comparable_archive_snapshot(snapshot)
+        }
+        observations = [observation for observation in observations if observation.page_id in comparable_pages]
+    for observation in observations:
+        document = file_observation_document(storage, observation, documents_by_id.get(observation.document_id))
         if document is not None:
             document_rows.append(_document_row(document))
     notes = [
@@ -784,11 +840,14 @@ def build_web_listening_manifest_v1(
     acquisition_profile_path: str | Path | None = None,
     capture_attempt_path: str | Path | None = None,
     precomputed_acquisition_evidence: dict | None = None,
+    rendered_yaml: bytes | None = None,
+    rendered_report: bytes | None = None,
 ) -> dict:
     """Build the reviewed web-listening-manifest.v1 JSON payload.
 
     The existing ScopeDocumentManifest YAML/Markdown exports remain compatibility
-    artifacts. This function builds the stable downstream handoff envelope.
+    artifacts. Supplied rendered bytes describe pending writes; direct callers
+    can still supply paths to compatibility files already on disk.
     """
     plan = load_monitor_scope_plan(scope_path)
     site, scope = find_scope_for_plan(storage, plan)
@@ -802,6 +861,7 @@ def build_web_listening_manifest_v1(
     if run.scope_id != scope.id:
         raise ValueError("Requested run does not belong to this scope")
 
+    historical_baseline_for_plan(storage, plan, scope)
     documents = storage.list_scope_documents(
         scope.id or 0, run_id=resolved_run_id, include_legacy_fallback=False
     )
@@ -830,18 +890,40 @@ def build_web_listening_manifest_v1(
     extraction_method = scope.fetch_mode or plan.fetch_mode or None
 
     snapshots = storage.list_page_snapshots_for_run(scope.id or 0, resolved_run_id)
-    current_pages = {snapshot.page_id: snapshot for snapshot in snapshots}
     prior_snapshots = [
         s
         for s in storage.list_scope_page_snapshots(scope.id or 0)
         if s.run_id < resolved_run_id
     ]
+    archived_snapshots = [s for s in prior_snapshots if s.metadata_json.get("historical_baseline")]
+    archived_pages = {s.page_id for s in archived_snapshots}
+    archive_inventory = _archive_inventory_observation(archived_snapshots, source_id)
+    archive_backed = bool(archived_pages) or run.run_type == "historical_baseline"
+    comparison_history = prior_snapshots
+    if archive_backed:
+        snapshots = [s for s in snapshots if is_comparable_archive_snapshot(s)]
+        comparison_history = [s for s in prior_snapshots if is_comparable_archive_snapshot(s)]
+    coverage_note = archive_pagination_note(snapshots) if archive_backed else ""
+    current_pages = {snapshot.page_id: snapshot for snapshot in snapshots}
+    previous_pages = {
+        snapshot.page_id: snapshot
+        for snapshot in sorted(comparison_history, key=lambda snapshot: (snapshot.run_id, snapshot.id or 0))
+    }
+    absence_basis = (
+        archive_absence_basis(scope, snapshots, comparison_history, archived_pages)
+        if archived_pages else previous_pages
+    )
+    coverage_allows_absence = absence_basis is not None
     pages = {p.id: p for p in storage.list_tracked_pages(scope.id or 0)}
     page_items = _page_link_items(
         scope_id=scope.id or 0,
         run=run,
         snapshots=snapshots,
-        history=prior_snapshots,
+        history=comparison_history,
+        previous=previous_pages,
+        absence_basis=absence_basis or {},
+        archive_backed=archive_backed,
+        archive_inventory=archive_inventory,
         pages=pages,
         source_id=source_id,
         input_paths=input_paths,
@@ -852,22 +934,43 @@ def build_web_listening_manifest_v1(
         for o in storage.list_file_observations(scope.id or 0)
         if o.run_id < resolved_run_id
     ]
+    snapshots_by_run_and_page = {
+        (snapshot.run_id, snapshot.page_id): snapshot
+        for snapshot in (*comparison_history, *snapshots)
+    } if archive_backed else {}
+    if archive_backed:
+        file_observations = [o for o in file_observations if o.page_id in current_pages]
+        prior_observations = [
+            o for o in prior_observations if (o.run_id, o.page_id) in snapshots_by_run_and_page
+        ]
+
+    def file_url_for_run(observation: FileObservation) -> str:
+        if archive_backed:
+            return directory_file_url(
+                storage, observation, snapshots_by_run_and_page.get((observation.run_id, observation.page_id)),
+            )
+        return observation.download_url or observation.discovered_url
+
     previous_files = {}
     for observation in sorted(prior_observations, key=lambda o: (o.run_id, o.id or 0)):
-        previous_files[observation.file_id] = observation
-    has_history = bool(prior_observations or prior_snapshots)
-    prior_discovered_urls = [
-        url for snapshot in prior_snapshots for url in snapshot.links
-    ]
+        url = file_url_for_run(observation)
+        previous_files[url if archive_backed else observation.file_id] = (observation, url)
+    has_history = bool(prior_observations or comparison_history)
+    prior_discovered_urls = {
+        _link_identity(url, archive_backed) for snapshot in comparison_history for url in snapshot.links
+    }
     discovered_items: list[dict] = []
     downloaded_assets: list[dict] = []
     seen_items: set[str] = set()
     seen_assets: set[str] = set()
+    observed_file_urls = set()
     for observation in file_observations:
+        observed_url = file_url_for_run(observation)
+        observed_file_urls.add(observed_url)
         tracked_page = storage.get_tracked_page(observation.page_id)
         document_id = observation.document_id
         document = documents_by_id.get(document_id) if document_id is not None else None
-        document = _observation_document(storage, observation, document)
+        document = file_observation_document(storage, observation, document)
         page_url = tracked_page.canonical_url if tracked_page else None
         discovered_item = _file_observation_item(
             observation,
@@ -879,28 +982,18 @@ def build_web_listening_manifest_v1(
             input_paths=input_paths,
             extraction_method=extraction_method,
             generated_text=generated_text,
+            directory_url=observed_url if archive_backed else None,
         )
-        previous = previous_files.get(observation.file_id)
+        prior = previous_files.get(observed_url if archive_backed else observation.file_id)
+        previous = prior[0] if prior is not None else None
         previous_document = (
             storage.get_document(previous.document_id)
             if previous and previous.document_id
             else None
         )
         if previous is not None:
-            previous_document = _observation_document(storage, previous, previous_document)
-        state = (
-            "existing"
-            if not has_history
-            else (
-                "new"
-                if previous is None
-                and find_new_links(
-                    prior_discovered_urls,
-                    [observation.download_url or observation.discovered_url],
-                )
-                else "existing"
-            )
-        )
+            previous_document = file_observation_document(storage, previous, previous_document)
+        state = "new" if has_history and previous is None and observed_url not in prior_discovered_urls else "existing"
         if (
             previous_document
             and document
@@ -916,6 +1009,12 @@ def build_web_listening_manifest_v1(
             parent_item_id=discovered_item["provenance"]["parent_item_id"],
         )
         discovered_item["metadata"]["source_run_id"] = resolved_run_id
+        observed_page = current_pages.get(observation.page_id)
+        if observed_page is not None:
+            _add_historical_snapshot_comparison(
+                discovered_item["metadata"], observed_page, previous_pages.get(observation.page_id), source_id,
+                archive_inventory if state == "new" else None,
+            )
         item_id = discovered_item["item_id"]
         if item_id not in seen_items:
             discovered_items.append(discovered_item)
@@ -954,18 +1053,14 @@ def build_web_listening_manifest_v1(
 
     # A missing file is established only by another observation of its parent
     # page. Mutable tracked-file activity flags cannot describe a historical run.
-    current_file_urls = sorted(
-        {o.download_url or o.discovered_url for o in file_observations}
-        | {item["url"] for item in page_items if item["status"] != "missing"}
+    current_file_urls = observed_file_urls | {
+        _link_identity(item["url"], archive_backed) for item in page_items if item["status"] != "missing"
+    }
+    missing_file_urls = (
+        {url for _, url in previous_files.values()} - current_file_urls
+        if coverage_allows_absence and not archive_backed else set()
     )
-    missing_file_urls = set(
-        find_new_links(
-            current_file_urls,
-            [o.download_url or o.discovered_url for o in previous_files.values()],
-        )
-    )
-    for previous in previous_files.values():
-        url = previous.download_url or previous.discovered_url
+    for previous, url in previous_files.values():
         if url not in missing_file_urls or previous.page_id not in current_pages:
             continue
         page = storage.get_tracked_page(previous.page_id)
@@ -979,6 +1074,7 @@ def build_web_listening_manifest_v1(
             input_paths=input_paths,
             extraction_method=extraction_method,
             generated_text=generated_text,
+            directory_url=url if archive_backed else None,
         )
         snapshot = current_pages[previous.page_id]
         item.update(
@@ -996,6 +1092,16 @@ def build_web_listening_manifest_v1(
             seen_items.add(item["item_id"])
 
     for item in page_items:
+        if archive_backed and item["item_state"] == "missing":
+            previous = previous_files.get(_link_identity(item["url"], archive_backed=True))
+            if previous is not None:
+                observation, _ = previous
+                item["metadata"].update(
+                    file_observation_id=observation.id or 0,
+                    prior_source_run_id=observation.run_id,
+                )
+                if observation.download_url and observation.download_url != item["url"]:
+                    item["metadata"]["download_url"] = observation.download_url
         if item["item_id"] not in seen_items:
             discovered_items.append(item)
             seen_items.add(item["item_id"])
@@ -1017,7 +1123,7 @@ def build_web_listening_manifest_v1(
                 "kind": "document_manifest_yaml",
                 "path": portable_yaml_path,
                 "media_type": "application/x-yaml",
-                "sha256": _sha256_file(yaml_path),
+                "sha256": _artifact_sha256(yaml_path, rendered_yaml),
                 "created_at": generated_text,
                 "provenance": artifact_provenance,
             }
@@ -1029,7 +1135,7 @@ def build_web_listening_manifest_v1(
                 "kind": "document_manifest_markdown",
                 "path": portable_report_path,
                 "media_type": "text/markdown",
-                "sha256": _sha256_file(report_path),
+                "sha256": _artifact_sha256(report_path, rendered_report),
                 "created_at": generated_text,
                 "provenance": artifact_provenance,
             }
@@ -1102,10 +1208,10 @@ def build_web_listening_manifest_v1(
                 "discovered_items": len(discovered_items),
                 "downloaded_assets": len(downloaded_assets),
                 "changed_items": run.pages_changed + run.files_changed,
-                "warnings": 0,
+                "warnings": int(bool(coverage_note)),
                 "errors": 1 if run.error_message else 0,
             },
-            "message": "Manifest exported for downstream document conversion.",
+            "message": f"Manifest exported for downstream document conversion. {coverage_note}".rstrip(),
         },
         "artifacts": {
             "reports": [entry for entry in compatibility_exports if entry["kind"] == "document_manifest_markdown"],
@@ -1155,7 +1261,11 @@ def build_web_listening_manifest_v1(
     }
     if acquisition_evidence is not None:
         payload["extensions"]["acquisition"] = acquisition_evidence
-    directory_entries = _directory_entry_items(storage, current_pages, prior_snapshots, pages)
+    if run.run_type == "historical_baseline":
+        receipt = storage.get_historical_baseline(scope.id)
+        if receipt and receipt["run_id"] == resolved_run_id:
+            payload["extensions"]["historical_baseline"] = receipt
+    directory_entries = _directory_entry_items(storage, current_pages, comparison_history, pages)
     if directory_entries:
         payload["extensions"]["directory_entries"] = directory_entries
     return payload

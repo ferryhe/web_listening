@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections import deque
+from collections import defaultdict, deque
+from collections.abc import Iterable
 import base64
 import binascii
 from dataclasses import dataclass, field
@@ -12,20 +13,25 @@ from pathlib import Path
 import stat
 import tempfile
 from typing import Optional
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+
+from bs4 import BeautifulSoup
 
 from web_listening.blocks.crawler import Crawler, resolve_request_headers
+from web_listening.blocks.acquisition_terminal import is_explicit_html_error_page
 from web_listening.blocks.acquisition_gateway import (
     AcquisitionGateway,
     AcquisitionOutcome,
     LegacyCrawlerGateway,
     legacy_document_runtime_attempt,
+    redact_persisted_value,
 )
 from web_listening.blocks.diff import (
     HTML_MEDIA_TYPES,
     compute_hash,
     extract_page_links,
     find_document_links,
+    html_document_base,
     select_compare_artifact,
 )
 from web_listening.blocks.document import DocumentProcessor, publish_execution_file
@@ -101,6 +107,269 @@ def canonicalize_tracked_url(url: str) -> str:
             "",
         )
     )
+
+
+ARCHIVE_DIRECTORY_SOURCE_VERSION = "markup-identity-and-base.v4"
+
+
+def canonical_archive_url(value: str) -> str:
+    try:
+        parts = urlsplit(value)
+        if (
+            parts.scheme not in {"http", "https"}
+            or not parts.hostname
+            or parts.username is not None
+            or any(character.isspace() for character in value)
+        ):
+            return ""
+        parts.port
+        return canonicalize_tracked_url(value)
+    except ValueError:
+        return ""
+
+
+def inspect_archive_directory_source(
+    html: str, url: str, *, require_document: bool = False,
+) -> tuple[str | None, set[str]]:
+    """Validate the actual captured markup and its declared pagination identity."""
+    is_xml = html.lstrip("\ufeff \t\r\n").startswith("<?xml")
+    parsed = BeautifulSoup(html, "xml" if is_xml else "html.parser")
+    root = parsed.find(True)
+    if root is None or (is_xml and root.name != "html") or (
+        require_document and (parsed.find("html") is None or parsed.find("body") is None)
+    ):
+        return "page.not_html", set()
+    if is_explicit_html_error_page(parsed):
+        return "page.error_document", set()
+    canonical_url = canonical_archive_url(url)
+    if not canonical_url:
+        return "page.invalid_link", set()
+    document_base = html_document_base(parsed, url)
+    try:
+        relations = [
+            (tag["href"].strip(), {
+                token.lower() for group in tag.get_attribute_list("rel") for token in (group or "").split()
+            })
+            for tag in parsed.find_all(["a", "link"], href=True)
+            if tag.has_attr("rel")
+        ]
+        declared = next((href for href, rel in relations if "canonical" in rel), None)
+        if declared is not None:
+            declared_url = canonical_archive_url(urljoin(document_base, declared))
+            canonical_parts = urlsplit(canonical_url)
+            declared_parts = urlsplit(declared_url)
+            expected = canonical_parts if declared_parts.query else canonical_parts._replace(query="")
+            if not declared_url or declared_parts != expected:
+                return "page.canonical_mismatch", set()
+        adjacent = {
+            urljoin(document_base, href)
+            for href, rel in relations
+            if href and not href.startswith("#") and rel & {"next", "prev", "previous"}
+        }
+    except ValueError:
+        return "page.invalid_link", set()
+    if any(canonical_archive_url(link) == canonical_url for link in adjacent):
+        return "page.pagination_self_link", set()
+    return None, adjacent
+
+
+def is_comparable_archive_snapshot(snapshot: PageSnapshot) -> bool:
+    metadata = snapshot.metadata_json
+    archived = bool(metadata.get("historical_baseline"))
+    if (
+        snapshot.directory_entries is None or metadata.get("directory_entries_unsupported")
+        or (not archived and snapshot.status_code != 200)
+        or metadata.get("archive_directory_comparable") is False
+    ):
+        return False
+    if metadata.get("archive_directory_source_version") == ARCHIVE_DIRECTORY_SOURCE_VERSION:
+        return metadata.get("archive_directory_comparable") is True
+    issue, _ = inspect_archive_directory_source(
+        snapshot.raw_html, snapshot.final_url, require_document=archived,
+    )
+    return issue is None
+
+
+def archive_pagination_links(snapshot: PageSnapshot) -> set[str]:
+    metadata = snapshot.metadata_json
+    if metadata.get("archive_directory_source_version") == ARCHIVE_DIRECTORY_SOURCE_VERSION:
+        return set(metadata.get("archive_pagination_links", ()))
+    _, adjacent = inspect_archive_directory_source(
+        snapshot.raw_html, snapshot.final_url, require_document=bool(metadata.get("historical_baseline")),
+    )
+    return adjacent
+
+
+def archive_page_targets(scope: CrawlScope, links: list[str], pagination: set[str]) -> set[str]:
+    candidates = (set(links) - set(find_document_links(links))) | pagination
+    return {
+        target for href in candidates
+        if (target := canonical_archive_url(href)) and is_page_url_in_scope(scope, target)
+    }
+
+
+def _unvisited_archive_pagination(snapshots: Iterable[PageSnapshot], captured: set[str]) -> set[str]:
+    return {
+        link
+        for snapshot in snapshots
+        for link in archive_pagination_links(snapshot)
+        if not (target := canonical_archive_url(link)) or target not in captured
+    }
+
+
+def archive_pagination_note(snapshots: list[PageSnapshot]) -> str:
+    captured = {canonicalize_tracked_url(snapshot.final_url) for snapshot in snapshots}
+    unvisited = _unvisited_archive_pagination(snapshots, captured)
+    if not unvisited:
+        return ""
+    links = ", ".join(redact_persisted_value(link) for link in sorted(unvisited))
+    return (
+        f"coverage.pagination_incomplete. Declared pagination was not compared at {links}. "
+        "Review the approved scope or restore a comparable capture before inferring withdrawals."
+    )
+
+
+def _unvisited_directory_links(scope: CrawlScope, pages: dict[int, PageSnapshot]) -> bool:
+    captured = {canonicalize_tracked_url(snapshot.final_url) for snapshot in pages.values()}
+    return bool(_unvisited_archive_pagination(pages.values(), captured)) or any(
+        archive_page_targets(scope, snapshot.links, set()) - captured
+        for snapshot in pages.values()
+    )
+
+
+def archive_absence_basis(
+    scope: CrawlScope,
+    snapshots: list[PageSnapshot],
+    comparable_history: list[PageSnapshot],
+    archived_pages: set[int],
+) -> dict[int, PageSnapshot] | None:
+    """Return the latest closed archive-backed comparison basis, if covered now."""
+    current = {snapshot.page_id: snapshot for snapshot in snapshots}
+    if not archived_pages <= current.keys() or _unvisited_directory_links(scope, current):
+        return None
+    observations = defaultdict(dict)
+    for snapshot in comparable_history:
+        observations[snapshot.run_id][snapshot.page_id] = snapshot
+    for run_id in sorted(observations, reverse=True):
+        candidate = observations[run_id]
+        if archived_pages <= candidate.keys() and not _unvisited_directory_links(scope, candidate):
+            return candidate if candidate.keys() <= current.keys() else None
+    return None
+
+
+def directory_file_url(
+    storage: Storage, observation: FileObservation, snapshot: PageSnapshot | None,
+) -> str:
+    resolved_url = observation.download_url or observation.discovered_url
+    if snapshot is not None and observation.attempt_id:
+        attempt = storage.get_acquisition_attempt(observation.attempt_id)
+        if attempt is not None:
+            requested_url = canonicalize_tracked_url(attempt.requested_url)
+            if any(requested_url == (canonicalize_tracked_url(url) or url) for url in snapshot.links):
+                return requested_url
+    return canonicalize_tracked_url(resolved_url) or resolved_url
+
+
+def file_observation_document(
+    storage: Storage, observation: FileObservation, document: Document | None
+) -> Document | None:
+    """Recover a run's file body from its existing immutable capture and blob index."""
+    if document is None:
+        return None
+    attempt = (
+        storage.get_acquisition_attempt(observation.attempt_id)
+        if observation.attempt_id
+        else None
+    )
+    capture = (
+        json.loads(attempt.canonical_json).get("result")
+        if attempt and attempt.canonical_json
+        else None
+    )
+    content = (capture or {}).get("content") or {}
+    digest = content.get("sha256")
+    if not digest:
+        # Legacy rows may have lost their original body through add_document's
+        # same-URL update. Preserve the URL, but never substitute a later body.
+        if any(
+            o.run_id > observation.run_id and o.document_id == observation.document_id
+            for o in storage.list_file_observations(observation.scope_id)
+        ):
+            return None
+        return document
+    blob = storage.get_blob(digest)
+    if blob is None:
+        return document if document.sha256 == digest else None
+    return document.model_copy(
+        update={
+            "title": content.get("metadata", {}).get("title") or "",
+            "sha256": digest,
+            "local_path": blob["canonical_path"],
+            "tracked_local_path": observation.tracked_local_path,
+            "content_type": content.get("media_type") or blob["content_type"],
+            "file_size": blob["file_size"],
+            "downloaded_at": attempt.finished_at,
+        }
+    )
+
+
+@dataclass(slots=True)
+class ArchiveFileChanges:
+    new: dict[str, tuple[PageSnapshot, FileObservation | None]] = field(default_factory=dict)
+    changed: dict[str, tuple[PageSnapshot, FileObservation, str]] = field(default_factory=dict)
+    missing: dict[str, tuple[PageSnapshot, FileObservation | None]] = field(default_factory=dict)
+
+
+def _archive_file_locations(
+    scope: CrawlScope, snapshots: Iterable[PageSnapshot],
+) -> dict[str, PageSnapshot]:
+    locations = {}
+    for snapshot in snapshots:
+        for href in find_document_links(snapshot.links):
+            url = canonicalize_tracked_url(href)
+            if url and is_file_url_in_scope(scope, url):
+                locations.setdefault(url, snapshot)
+    return locations
+
+
+def archive_file_changes(
+    storage: Storage,
+    scope: CrawlScope,
+    current: list[PageSnapshot],
+    prior: list[PageSnapshot],
+    absence_basis: dict[int, PageSnapshot] | None,
+) -> ArchiveFileChanges:
+    """Compare listed file identities and use download observations for asset evidence."""
+    current_parents = {(page.run_id, page.page_id): page for page in current}
+    prior_parents = {(page.run_id, page.page_id): page for page in prior}
+    current_files: dict[str, FileObservation] = {}
+    previous_files: dict[str, FileObservation] = {}
+    for observation in storage.list_file_observations(scope.id):
+        key = (observation.run_id, observation.page_id)
+        if key in current_parents:
+            current_files[directory_file_url(storage, observation, current_parents[key])] = observation
+        elif key in prior_parents:
+            previous_files[directory_file_url(storage, observation, prior_parents[key])] = observation
+
+    current_listed = _archive_file_locations(scope, current)
+    known_listed = _archive_file_locations(scope, prior)
+    previous_complete = _archive_file_locations(scope, (absence_basis or {}).values())
+    result = ArchiveFileChanges()
+    for url, parent in current_listed.items():
+        observation = current_files.get(url)
+        if url not in known_listed:
+            if prior:
+                result.new[url] = (parent, observation)
+            continue
+        previous = previous_files.get(url)
+        if observation and observation.document_id and previous and previous.document_id:
+            document = file_observation_document(storage, observation, storage.get_document(observation.document_id))
+            older = file_observation_document(storage, previous, storage.get_document(previous.document_id))
+            if document and older and document.sha256 and older.sha256 and document.sha256 != older.sha256:
+                result.changed[url] = (parent, observation, older.sha256)
+    for url in previous_complete.keys() - current_listed.keys():
+        result.missing[url] = (previous_complete[url], previous_files.get(url))
+    return result
 
 
 def get_origin(url: str) -> str:
@@ -181,6 +450,16 @@ class TreeCrawlResult:
     new_files: list[str] = field(default_factory=list)
     changed_files: list[str] = field(default_factory=list)
     missing_files: list[str] = field(default_factory=list)
+    archive_coverage_note: str = ""
+
+
+class CommittedTreeRunError(RuntimeError):
+    """The exact crawl committed, but returning it failed during transaction cleanup."""
+
+    def __init__(self, result: TreeCrawlResult, failure: BaseException):
+        super().__init__(str(failure))
+        self.result = result
+        self.failure = failure
 
 
 class TreeCrawler:
@@ -662,9 +941,13 @@ class TreeCrawler:
             raise ValueError("acquisition_gateway is required for formal tree run")
         self._require_admitted_seed(scope.seed_url)
         self.storage.begin_execution_transaction()
+        preserve_failed_run = False
         try:
+            archive_receipt = self.storage.get_historical_baseline(scope.id) if scope.id is not None else None
+            preserve_failed_run = archive_receipt is None
             result = self._run_scope_in_transaction(
                 scope,
+                archive_receipt=archive_receipt,
                 institution=institution,
                 download_files=download_files,
             )
@@ -672,18 +955,33 @@ class TreeCrawler:
             self.storage.rollback_execution_transaction()
             raise
         except Exception:
-            self.storage.commit_execution_transaction()
+            if preserve_failed_run:
+                self.storage.commit_execution_transaction()
+            else:
+                self.storage.rollback_execution_transaction()
             raise
         except BaseException:
             self.storage.rollback_execution_transaction()
             raise
-        self.storage.commit_execution_transaction()
+        try:
+            self.storage.commit_execution_transaction()
+        except BaseException as exc:
+            if archive_receipt is not None and not self.storage.execution_transaction_active:
+                try:
+                    persisted = self.storage.get_crawl_run(result.run.id)
+                except Exception:
+                    persisted = None
+                # A rolled-back ID can be reused by another writer. Match the exact run.
+                if persisted == result.run:
+                    raise CommittedTreeRunError(result, exc) from exc
+            raise
         return result
 
     def _run_scope_in_transaction(
         self,
         scope: CrawlScope,
         *,
+        archive_receipt: dict | None,
         institution: str = "",
         download_files: bool = True,
     ) -> TreeCrawlResult:
@@ -693,11 +991,14 @@ class TreeCrawler:
             raise ValueError("scope.id must not be None for incremental tree runs")
         self._require_admitted_seed(scope.seed_url)
 
-        stored_scope = self.storage.update_crawl_scope(scope)
-        if not stored_scope.is_initialized:
+        current_scope = self.storage.get_crawl_scope(scope.id)
+        if not scope.is_initialized or current_scope is None or not current_scope.is_initialized:
             raise ValueError(
-                f"Scope {stored_scope.id} is not initialized. Run bootstrap_scope() first."
+                f"Scope {scope.id} is not initialized for this run. Load the latest scope and retry after initialization."
             )
+        stored_scope = self.storage.update_crawl_scope(
+            scope.model_copy(update={"baseline_run_id": current_scope.baseline_run_id})
+        )
 
         run = self.storage.add_crawl_run(
             CrawlRun(
@@ -727,8 +1028,32 @@ class TreeCrawler:
             tracked_file.canonical_url: tracked_file
             for tracked_file in self.storage.list_tracked_files(stored_scope.id)
         }
+        archive_backed = archive_receipt is not None
         confirmed_missing_pages: set[str] = set()
         traversal_complete = True
+        comparable_prior: dict[int, PageSnapshot | None] = {}
+
+        def previous_archive_snapshot(page: TrackedPage | None) -> PageSnapshot | None:
+            if page is None or page.latest_snapshot_id is None:
+                return None
+            if page.id not in comparable_prior:
+                latest = self.storage.get_page_snapshot(page.latest_snapshot_id)
+                if latest is not None and is_comparable_archive_snapshot(latest):
+                    comparable_prior[page.id] = latest
+                else:
+                    snapshots = sorted(
+                        self.storage.list_page_snapshots(page.id),
+                        key=lambda snapshot: (snapshot.run_id, snapshot.id),
+                        reverse=True,
+                    )
+                    comparable_prior[page.id] = next(
+                        (
+                            snapshot for snapshot in snapshots
+                            if snapshot.run_id < run.id and is_comparable_archive_snapshot(snapshot)
+                        ),
+                        None,
+                    )
+            return comparable_prior[page.id]
 
         try:
             while queued_pages and requested_pages < stored_scope.max_pages:
@@ -764,6 +1089,7 @@ class TreeCrawler:
                         outcome.classification == "not_found"
                         and canonical_final == canonical_request
                         and canonical_final in existing_pages
+                        and (not archive_backed or previous_archive_snapshot(existing_pages[canonical_final]) is not None)
                         and is_page_url_in_scope(stored_scope, canonical_final)
                     ):
                         confirmed_missing_pages.add(canonical_request)
@@ -807,9 +1133,7 @@ class TreeCrawler:
                     continue
 
                 previous_page = existing_pages.get(canonical_page_url)
-                previous_hash = (
-                    previous_page.latest_hash if previous_page is not None else ""
-                )
+                previous_hash = previous_page.latest_hash if previous_page is not None else ""
                 hash_basis, compare_text = select_compare_artifact(
                     fit_markdown=page.fit_markdown,
                     markdown=page.markdown,
@@ -821,15 +1145,28 @@ class TreeCrawler:
                     page.final_url or request_url,
                     include_directory_entries=page_in_scope and page.status_code == 200,
                     content_type=directory_media_type,
+                    archive_directory=archive_backed,
                 )
+                archive_issue = None
+                pagination_links: set[str] = set()
+                if archive_backed:
+                    if directory_entries is None:
+                        archive_issue = "page.not_comparable"
+                    else:
+                        archive_issue, pagination_links = inspect_archive_directory_source(
+                            page.raw_html, page.final_url or request_url,
+                        )
+                audit_only = archive_issue is not None
                 tracked_page = None
                 if page_in_scope:
-                    tracked_page = self.storage.upsert_tracked_page(
-                        scope_id=stored_scope.id,
-                        canonical_url=canonical_page_url,
-                        depth=depth,
-                        run_id=run.id,
-                    )
+                    tracked_page = previous_page if audit_only else None
+                    if tracked_page is None:
+                        tracked_page = self.storage.upsert_tracked_page(
+                            scope_id=stored_scope.id,
+                            canonical_url=canonical_page_url,
+                            depth=depth,
+                            run_id=run.id,
+                        )
                     snapshot = self.storage.add_page_snapshot(
                         PageSnapshot(
                             scope_id=stored_scope.id,
@@ -850,10 +1187,16 @@ class TreeCrawler:
                                 "hash_basis": hash_basis,
                                 "hash_normalization": "whitespace-normalized-v1",
                                 "tree_depth": depth,
-                                "directory_entries_unsupported": (
+                                "directory_entries_unsupported": audit_only or (
                                     bool(directory_media_type)
                                     and directory_media_type not in HTML_MEDIA_TYPES
                                 ),
+                                **({
+                                    "archive_directory_comparable": not audit_only,
+                                    "archive_directory_source_version": ARCHIVE_DIRECTORY_SOURCE_VERSION,
+                                    "archive_directory_issue": archive_issue,
+                                    "archive_pagination_links": sorted(pagination_links),
+                                } if archive_backed else {}),
                             },
                             fetch_mode=self._accepted_fetch_mode(
                                 outcome, stored_scope.fetch_mode
@@ -861,9 +1204,14 @@ class TreeCrawler:
                             final_url=page.final_url,
                             status_code=page.status_code,
                             links=page_links,
-                            directory_entries=directory_entries,
+                            directory_entries=None if audit_only else directory_entries,
                         )
                     )
+                    if audit_only:
+                        result.pages.append(tracked_page)
+                        processed_page_urls.add(canonical_page_url)
+                        traversal_complete = False
+                        continue
                     tracked_page = self.storage.upsert_tracked_page(
                         scope_id=stored_scope.id,
                         canonical_url=canonical_page_url,
@@ -875,7 +1223,12 @@ class TreeCrawler:
                     result.pages.append(tracked_page)
                     processed_page_urls.add(canonical_page_url)
                     page_id_by_url[canonical_page_url] = tracked_page.id
-                    if previous_page is None:
+                    first_comparison = previous_page is None
+                    if archive_backed:
+                        prior = previous_archive_snapshot(previous_page)
+                        first_comparison = prior is None
+                        previous_hash = prior.content_hash if prior else ""
+                    if first_comparison:
                         result.new_pages.append(canonical_page_url)
                     elif previous_hash and previous_hash != snapshot.content_hash:
                         result.changed_pages.append(canonical_page_url)
@@ -891,11 +1244,16 @@ class TreeCrawler:
                         )
 
                 document_links = set(find_document_links(page_links))
-                for link in page_links:
+                pagination_targets = archive_page_targets(stored_scope, [], pagination_links)
+                additional_pages = [
+                    link for link in sorted(pagination_links - set(page_links))
+                    if canonical_archive_url(link) in pagination_targets
+                ]
+                for link in (*page_links, *additional_pages):
                     canonical_link = canonicalize_tracked_url(link)
                     if not canonical_link:
                         continue
-                    if link in document_links:
+                    if link in document_links and canonical_link not in pagination_targets:
                         if not page_in_scope:
                             continue
                         if not is_file_url_in_scope(stored_scope, canonical_link):
@@ -987,26 +1345,25 @@ class TreeCrawler:
                             continue
                         result.files.append(tracked_file)
                         processed_file_urls.add(admitted_file_url)
-                        if previous_file is None:
-                            result.new_files.append(admitted_file_url)
-                        elif (
-                            previous_sha256
-                            and tracked_file.latest_sha256
-                            and previous_sha256 != tracked_file.latest_sha256
-                        ):
-                            result.changed_files.append(admitted_file_url)
+                        if not archive_backed:
+                            if previous_file is None:
+                                result.new_files.append(admitted_file_url)
+                            elif (
+                                previous_sha256
+                                and tracked_file.latest_sha256
+                                and previous_sha256 != tracked_file.latest_sha256
+                            ):
+                                result.changed_files.append(admitted_file_url)
                         continue
 
                     if not is_page_url_in_scope(stored_scope, canonical_link):
                         result.skipped_external_pages += 1
                         continue
-                    if depth >= stored_scope.max_depth:
+                    already_scheduled = canonical_link in queued_page_urls or canonical_link in processed_page_urls
+                    if depth >= stored_scope.max_depth and (not archive_backed or not already_scheduled):
                         traversal_complete = False
                         continue
-                    if (
-                        canonical_link in queued_page_urls
-                        or canonical_link in processed_page_urls
-                    ):
+                    if already_scheduled:
                         result.skipped_duplicate_pages += 1
                         continue
                     queued_pages.append(
@@ -1018,20 +1375,34 @@ class TreeCrawler:
                     )
                     queued_page_urls.add(canonical_link)
 
-            budget_truncated = bool(queued_pages)
-            if traversal_complete and not budget_truncated:
+            result.missing_pages = sorted(confirmed_missing_pages)
+            if archive_receipt is not None:
+                archived_pages: set[int] = set()
+                current: list[PageSnapshot] = []
+                past: list[PageSnapshot] = []
+                for snapshot in self.storage.list_scope_page_snapshots(stored_scope.id):
+                    if snapshot.run_id == archive_receipt["run_id"]:
+                        archived_pages.add(snapshot.page_id)
+                    if is_comparable_archive_snapshot(snapshot):
+                        if snapshot.run_id == run.id:
+                            current.append(snapshot)
+                        elif snapshot.run_id < run.id:
+                            past.append(snapshot)
+                result.archive_coverage_note = archive_pagination_note(current)
+                absence_basis = archive_absence_basis(stored_scope, current, past, archived_pages)
+                file_changes = archive_file_changes(self.storage, stored_scope, current, past, absence_basis)
+                result.new_files = sorted(file_changes.new)
+                result.changed_files = sorted(file_changes.changed)
+                result.missing_files = sorted(file_changes.missing)
+            elif traversal_complete and not queued_pages:
                 result.missing_pages = sorted(
-                    url
-                    for url, page in existing_pages.items()
+                    url for url, page in existing_pages.items()
                     if page.is_active and url not in processed_page_urls
                 )
                 result.missing_files = sorted(
-                    url
-                    for url, tracked_file in existing_files.items()
+                    url for url, tracked_file in existing_files.items()
                     if tracked_file.is_active and url not in processed_file_urls
                 )
-            else:
-                result.missing_pages = sorted(confirmed_missing_pages)
             updated_run = self.storage.update_crawl_run(
                 run.id,
                 status="completed",
@@ -1063,24 +1434,26 @@ class TreeCrawler:
                 new_files=result.new_files,
                 changed_files=result.changed_files,
                 missing_files=result.missing_files,
+                archive_coverage_note=result.archive_coverage_note,
             )
         except _ROLLBACK_REQUIRED_EXECUTION_ERRORS:
             raise
         except Exception as exc:
-            self.storage.update_crawl_run(
-                run.id,
-                status="failed",
-                finished_at=datetime.now(timezone.utc),
-                pages_seen=len(result.pages),
-                files_seen=len(result.files),
-                pages_changed=len(result.new_pages)
-                + len(result.changed_pages)
-                + len(result.missing_pages),
-                files_changed=len(result.new_files)
-                + len(result.changed_files)
-                + len(result.missing_files),
-                error_message=str(exc),
-            )
+            if not archive_backed:
+                self.storage.update_crawl_run(
+                    run.id,
+                    status="failed",
+                    finished_at=datetime.now(timezone.utc),
+                    pages_seen=len(result.pages),
+                    files_seen=len(result.files),
+                    pages_changed=len(result.new_pages)
+                    + len(result.changed_pages)
+                    + len(result.missing_pages),
+                    files_changed=len(result.new_files)
+                    + len(result.changed_files)
+                    + len(result.missing_files),
+                    error_message=str(exc),
+                )
             raise RuntimeError(
                 f"Incremental tree crawl failed for scope {stored_scope.id}: {exc}"
             ) from exc

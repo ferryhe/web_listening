@@ -5,3 +5,4 @@
 /docs/testing/fixtures/playwright-1.64.1-candidate-windows-amd64-py3.12.14.lock -text whitespace=cr-at-eol
 /docs/testing/fixtures/playwright-1.64.1-python-conda-win-64.json -text whitespace=cr-at-eol
 /docs/testing/fixtures/playwright-1.64.1-candidate.patch text eol=lf whitespace=-blank-at-eol
+/tests/fixtures/historical_baseline/*.html text eol=lf

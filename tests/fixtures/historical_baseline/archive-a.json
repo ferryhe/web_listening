@@ -1,0 +1,26 @@
+{
+  "schema_version": "historical-baseline-archive.v1",
+  "scope_fingerprint": "0161473d64682a9609a6058478bc075efddb90045efc1dcb8c752fa00db21d3b",
+  "archive_source": "SOA-style directory sample, reduced for redistribution",
+  "coverage": {
+    "evidence": "The archived navigation enumerated both pages; the second page ends the directory.",
+    "expected_page_urls": [
+      "https://example.com/research/topics/artificial-intelligence-res-report-list/",
+      "https://example.com/research/topics/artificial-intelligence-res-report-list/?page=2"
+    ]
+  },
+  "pages": [
+    {
+      "original_url": "https://example.com/research/topics/artificial-intelligence-res-report-list/",
+      "observed_at": "2026-11-10T14:30:00Z",
+      "path": "a.html",
+      "sha256": "ce97dd35b29f4935b71ab6a472b407986d588ff32dbeef031f329932fd6bd99e"
+    },
+    {
+      "original_url": "https://example.com/research/topics/artificial-intelligence-res-report-list/?page=2",
+      "observed_at": "2026-11-10T14:30:00Z",
+      "path": "page-2.html",
+      "sha256": "7aafc2f7ba90ab360c772e7b648910ece6e58596a989aa6bb22aa4d47656470e"
+    }
+  ]
+}

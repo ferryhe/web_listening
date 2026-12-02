@@ -123,6 +123,8 @@ def governed_read_failure_payload(
             result["http_budget"] = usage.receipt()
         except HttpBudgetError:
             result["http_budget_operation_id"] = usage.operation_id
+    elif operation_id := getattr(error, "http_budget_operation_id", None):
+        result["http_budget_operation_id"] = operation_id
     return result
 
 

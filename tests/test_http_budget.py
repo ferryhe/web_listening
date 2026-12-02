@@ -2560,3 +2560,185 @@ def test_budgeted_manifest_defaults_keep_old_scope_and_run_artifacts(tmp_path, m
     assert len(set(expected_keys.values())) == 2
     assert len(receipts) == 4 and receipts[0] == prior_receipt
     assert all(row["used_this_operation"] == 0 and row["remaining"] == 30 for row in receipts)
+
+
+@pytest.mark.parametrize(("budgeted", "mode"), [(True, "browser"), (True, "http"), (False, "browser")])
+def test_new_tree_scope_uses_approved_fetch_identity_when_budgeted(tmp_path, monkeypatch, budgeted, mode):
+    from contextlib import closing
+    from dataclasses import replace
+
+    from tests.test_prepared_scope_execution import _Transport, _governed_gateway, _scope_plan, _write_authority
+    from web_listening.blocks import staged_workflow
+    from web_listening.blocks.http_budget import HttpBudgetSpec, default_http_budget_path, read_http_budget
+    from web_listening.blocks.monitor_scope_planner import compute_scope_fingerprint
+    from web_listening.blocks.storage import Storage
+
+    tracking = tmp_path / "state.db"
+    original = _scope_plan()
+    seed = original.seed_url
+    robots = seed + "robots.txt"
+    transport = _Transport({
+        robots: (404, b"", {}),
+        seed: (200, b"<html><h1>Directory</h1></html>", {"content-type": "text/html"}),
+    })
+    monkeypatch.setattr(staged_workflow.settings, "db_path", tracking)
+    monkeypatch.setattr(staged_workflow.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(staged_workflow, "_compile_acquisition_gateway", lambda *a, **kw: _governed_gateway(transport))
+    scope_path, profile = _write_authority(tmp_path, original)
+    options = {"scope_path": scope_path, "acquisition_profile_path": profile}
+    first = staged_workflow.bootstrap_scope(**options).results[0]
+    config = {"wait_until": "domcontentloaded"} if mode == "browser" else {"headers": {"accept": "text/html"}}
+    revised = replace(original, scope_id=None, allowed_file_prefixes=["/documents"], fetch_mode=mode, fetch_config_json=config)
+    canonical = compute_scope_fingerprint(
+        seed_url=seed, allowed_page_prefixes=revised.allowed_page_prefixes,
+        allowed_file_prefixes=revised.allowed_file_prefixes, fetch_mode=mode,
+    )
+    _write_authority(tmp_path, replace(revised, scope_fingerprint=canonical))
+    transport.requests.clear()
+    budget = HttpBudgetSpec(budget_id="daily", limit=30) if budgeted else None
+    updated = staged_workflow.bootstrap_scope(**options, http_budget=budget)
+    new = updated.results[0]
+    assert new.status == "completed" and new.scope_id != first.scope_id
+    with closing(Storage(tracking)) as storage:
+        old_scope = storage.get_crawl_scope(first.scope_id)
+        new_scope = storage.get_crawl_scope(new.scope_id)
+        site = storage.get_site(old_scope.site_id)
+        assert old_scope.site_id == new_scope.site_id
+        assert (site.fetch_mode, site.fetch_config_json) == ("http", {})
+        assert (old_scope.fetch_mode, old_scope.fetch_config_json) == ("http", {})
+        assert (new_scope.fetch_mode, new_scope.fetch_config_json) == ((mode, config) if budgeted else ("http", {}))
+    assert transport.requests == [robots, seed]
+    if not budgeted:
+        assert updated.http_budget is None and not default_http_budget_path().exists()
+        return
+    assert updated.http_budget["scope_key"] == canonical
+    skipped = staged_workflow.bootstrap_scope(**options, http_budget=budget)
+    assert skipped.results[0].status == "skipped"
+    run = staged_workflow.run_scope(**options, http_budget=budget)
+    rows = read_http_budget(default_http_budget_path(), "daily")
+    assert [(row["scope_key"], row["scope_id"], row["run_id"], row["stop_reason"]) for row in rows] == [
+        (canonical, new.scope_id, new.run_id, "completed"),
+        (canonical, new.scope_id, None, "already_initialized"),
+        (canonical, new.scope_id, run.result.run_id, "completed"),
+    ]
+    assert [row["used_this_operation"] for row in rows] == [2, 2, 2]
+    assert rows[-1]["remaining"] == 24 and transport.requests == [robots, seed] * 3
+
+
+@pytest.mark.parametrize("phase", ["finish", "finish_exclusive", "receipt"])
+def test_rest_local_manifest_ledger_failure_returns_its_operation(tmp_path, monkeypatch, phase):
+    import sqlite3
+    from contextlib import closing
+    from dataclasses import replace
+
+    from fastapi.testclient import TestClient
+
+    from tests.test_prepared_scope_execution import _scope_plan
+    from web_listening.api.app import create_app
+    from web_listening.blocks import job_artifacts, staged_workflow
+    from web_listening.blocks.http_budget import HttpBudgetOperation, default_http_budget_path, read_http_budget
+    from web_listening.blocks.monitor_scope_planner import render_yaml_text
+    from web_listening.blocks.storage import Storage
+    from web_listening.models import CrawlRun, CrawlScope, Site
+
+    tracking = tmp_path / "state.db"
+    monkeypatch.setattr(staged_workflow.settings, "db_path", tracking)
+    monkeypatch.setattr(staged_workflow.settings, "data_dir", tmp_path)
+    plan = replace(_scope_plan(), scope_id=None)
+    with closing(Storage(tracking)) as storage:
+        site = storage.add_site(Site(name="demo", url=plan.seed_url))
+        scope = storage.add_crawl_scope(CrawlScope(
+            site_id=site.id, seed_url=plan.seed_url,
+            allowed_page_prefixes=plan.allowed_page_prefixes, allowed_file_prefixes=plan.allowed_file_prefixes,
+        ))
+        run = storage.add_crawl_run(CrawlRun(scope_id=scope.id, run_type="bootstrap", status="completed"))
+        storage.update_crawl_scope(scope.model_copy(update={"baseline_run_id": run.id}))
+    plans = tmp_path / "plans"
+    plans.mkdir()
+    (plans / "monitor_scope_demo.yaml").write_text(render_yaml_text(plan), encoding="utf-8")
+    monkeypatch.setattr(staged_workflow, "_compile_acquisition_gateway", lambda *a, **kw: pytest.fail("local-only export"))
+    sidecar = default_http_budget_path()
+    real_connect = sqlite3.connect
+
+    def short_timeout(database, *args, **kwargs):
+        if str(database) == str(sidecar):
+            kwargs["timeout"] = 0.025
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", short_timeout)
+    holder = []
+    calls = []
+    job_reads = []
+    method = "finish" if phase.startswith("finish") else "receipt"
+    original = getattr(HttpBudgetOperation, method)
+
+    def track_job_read(*args, **kwargs):
+        job_reads.append(kwargs["operation_id"])
+        return read_http_budget(*args, **kwargs)
+
+    monkeypatch.setattr(job_artifacts, "read_http_budget", track_job_read)
+
+    def hold_then_call(usage, *args, **kwargs):
+        calls.append(usage.operation_id)
+        if not holder:
+            connection = real_connect(sidecar, check_same_thread=False)
+            connection.execute("BEGIN IMMEDIATE" if phase == "finish" else "BEGIN EXCLUSIVE")
+            holder.append(connection)
+        return original(usage, *args, **kwargs)
+
+    monkeypatch.setattr(HttpBudgetOperation, method, hold_then_call)
+    try:
+        response = TestClient(create_app()).get(f"/api/v1/monitor-scopes/{scope.id}/manifest/latest", params={
+            "http_budget_id": "daily", "http_budget_limit": 30,
+        })
+    finally:
+        for connection in holder:
+            connection.rollback()
+            connection.close()
+    assert response.status_code == 502
+    payload = response.json()
+    assert payload["error_code"] == "http_budget.ledger_error"
+    receipt, = read_http_budget(sidecar, "daily")
+    assert calls == [receipt["operation_id"]]
+    assert job_reads == []
+    assert response.headers["X-HTTP-Budget-Operation-ID"] == receipt["operation_id"]
+    assert (receipt["scope_id"], receipt["run_id"], receipt["events"], receipt["remaining"]) == (scope.id, run.id, [], 30)
+    if phase != "finish":
+        assert payload["http_budget_operation_id"] == receipt["operation_id"] and "http_budget" not in payload
+    else:
+        assert payload["http_budget"] == receipt and receipt["stop_reason"] is None
+
+
+def test_missing_budget_receipt_keeps_id_without_another_ledger_read(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from web_listening.blocks import http_budget
+    from web_listening.blocks.governed_read import governed_read_failure_payload
+
+    usage = HttpBudget(tmp_path / "budget.db", "daily", 30).begin("run")
+    missing = replace(usage, operation_id="missing")
+    monkeypatch.setattr(http_budget.HttpBudgetOperation, "finish", lambda *a, **kw: pytest.fail("receipt read already failed"))
+    with pytest.raises(http_budget.HttpBudgetError, match="operation was not found") as raised:
+        with missing.activate(finish=True):
+            missing.receipt()
+    monkeypatch.setattr(http_budget, "read_http_budget", lambda *a, **kw: pytest.fail("receipt read already failed"))
+    assert governed_read_failure_payload(raised.value)["http_budget_operation_id"] == missing.operation_id
+    preflight = governed_read_failure_payload(http_budget.HttpBudgetError("ledger unavailable"))
+    assert "http_budget" not in preflight and "http_budget_operation_id" not in preflight
+
+
+def test_budget_activation_keeps_primary_error_if_stop_write_fails(tmp_path, monkeypatch):
+    from web_listening.blocks.http_budget import HttpBudgetError, HttpBudgetOperation
+
+    usage = HttpBudget(tmp_path / "budget.db", "daily", 30).begin("run")
+    primary = ValueError("original operation failed")
+
+    def unavailable_finish(*args, **kwargs):
+        raise HttpBudgetError("ledger unavailable")
+
+    monkeypatch.setattr(HttpBudgetOperation, "finish", unavailable_finish)
+    with pytest.raises(ValueError, match="original operation failed") as raised:
+        with usage.activate(finish=True):
+            raise primary
+    assert raised.value is primary
+    assert raised.value.http_budget_operation_id == usage.operation_id

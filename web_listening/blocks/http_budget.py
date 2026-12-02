@@ -21,6 +21,9 @@ RequestKind = Literal["robots", "page", "download", "content"]
 class HttpBudgetError(RuntimeError):
     """The HTTP allowance could not be used safely."""
 
+    http_budget_operation_id: str | None = None
+    http_budget_usage: HttpBudgetOperation | None = None
+
 
 class HttpBudgetLimitConflict(HttpBudgetError):
     def __init__(self) -> None:
@@ -238,6 +241,9 @@ class HttpBudgetOperation:
         try:
             yield self
         except BaseException as error:
+            if isinstance(error, HttpBudgetError) and error.http_budget_operation_id == self.operation_id:
+                # This operation's own finish or receipt already failed.
+                raise
             from web_listening.blocks.governed_read import (
                 GOVERNED_READ_RUNTIME_ERRORS,
                 governed_read_failure_details,
@@ -280,14 +286,19 @@ class HttpBudgetOperation:
             )
 
     def finish(self, reason: str, *, overwrite: bool = False) -> None:
-        with _connect(self.path, write=True) as connection:
-            connection.execute(
-                """
-                UPDATE http_operations SET stop_reason = ?
-                WHERE operation_id = ? AND (stop_reason IS NULL OR ?)
-                """,
-                (reason, self.operation_id, overwrite),
-            )
+        try:
+            with _connect(self.path, write=True) as connection:
+                connection.execute(
+                    """
+                    UPDATE http_operations SET stop_reason = ?
+                    WHERE operation_id = ? AND (stop_reason IS NULL OR ?)
+                    """,
+                    (reason, self.operation_id, overwrite),
+                )
+        except HttpBudgetError as error:
+            error.http_budget_operation_id = self.operation_id
+            error.http_budget_usage = self
+            raise
 
     def record_delivery_failure(
         self, error: BaseException, stage: str, *,
@@ -303,9 +314,13 @@ class HttpBudgetOperation:
             error.add_note("HTTP allowance delivery-stage persistence failed")
 
     def receipt(self) -> dict:
-        receipts = read_http_budget(self.path, self.budget_id, operation_id=self.operation_id)
-        if not receipts:
-            raise HttpBudgetError("HTTP allowance operation was not found")
+        try:
+            receipts = read_http_budget(self.path, self.budget_id, operation_id=self.operation_id)
+            if not receipts:
+                raise HttpBudgetError("HTTP allowance operation was not found")
+        except HttpBudgetError as error:
+            error.http_budget_operation_id = self.operation_id
+            raise
         return receipts[0]
 
     def _record(

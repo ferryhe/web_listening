@@ -116,6 +116,7 @@ def ensure_tree_scope(
     max_depth: int,
     max_pages: int,
     max_files: int,
+    use_target_fetch_for_new_scope: bool = False,
 ) -> CrawlScope:
     desired = build_scope_from_site(
         site,
@@ -136,6 +137,11 @@ def ensure_tree_scope(
                 "fetch_config_json": target.fetch_config_json,
             }
         )
+    if use_target_fetch_for_new_scope:
+        return desired.model_copy(update={
+            "fetch_mode": target.fetch_mode,
+            "fetch_config_json": target.fetch_config_json,
+        })
     return desired
 
 
@@ -209,6 +215,7 @@ def run_bootstrap(
                     max_depth=effective_max_depth,
                     max_pages=effective_max_pages,
                     max_files=effective_max_files,
+                    use_target_fetch_for_new_scope=usage is not None,
                 )
                 if (
                     scope.id is not None

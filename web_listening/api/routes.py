@@ -1200,15 +1200,20 @@ def get_latest_scope_manifest(
         try:
             with http_budget_delivery_stage(usage, "reading_artifact"):
                 content = _read_text_if_present(envelope.artifact_path)
+        except BaseException:
+            if usage is not None:
+                persist_manifest_job_stop(db_path=settings.db_path, job=envelope.job)
+            raise
+        else:
             if usage is not None:
                 usage.finish("completed")
-        finally:
-            if usage is not None:
                 envelope.job = persist_manifest_job_stop(db_path=settings.db_path, job=envelope.job)
     except HttpBudgetLimitConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except HttpBudgetError as exc:
-        headers = {"X-HTTP-Budget-Operation-ID": usage.operation_id} if usage is not None else None
+        headers = _http_budget_error_headers(exc)
+        if headers is None and usage is not None:
+            headers = {"X-HTTP-Budget-Operation-ID": usage.operation_id}
         return JSONResponse(status_code=502, content=governed_read_failure_payload(exc), headers=headers)
     except ScopeNotFoundError as exc:
         if http_budget is None:

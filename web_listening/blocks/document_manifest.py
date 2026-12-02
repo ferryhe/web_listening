@@ -425,15 +425,17 @@ def _resolve_legacy_directory_entries(
     return result
 
 
-type DirectoryEntryKey = tuple[str, str, tuple[str, ...], str]
+type HeadingOptions = tuple[tuple[str, ...], ...]
+type DirectoryEntryKey = tuple[str, str, tuple[str, ...], str, HeadingOptions]
 
 
 def _missing_directory_context(old: DirectoryEntryKey, new: DirectoryEntryKey) -> bool:
-    old_headings, new_headings = old[2], new[2]
-    common_length = min(len(old_headings), len(new_headings))
-    return old_headings[:common_length] == new_headings[:common_length] and (
-        not old[3] or not new[3] or old[3] == new[3]
-    )
+    if old[3] and new[3] and old[3] != new[3]:
+        return False
+    # An uncertain slot must stay in its original position relative to reliable headings.
+    old_slots = old[4] or tuple((label,) for label in old[2])
+    new_slots = new[4] or tuple((label,) for label in new[2])
+    return all(not set(before).isdisjoint(after) for before, after in zip(old_slots, new_slots))
 
 
 def _recorded_page_media_type(storage: Storage, snapshot: PageSnapshot) -> str:
@@ -506,27 +508,51 @@ def _directory_entry_items(
                 entry.anchor_text,
                 tuple(entry.identity_heading_path or []),
                 entry.context_text,
+                tuple(tuple(sorted(set(options))) for options in entry.identity_heading_choices),
             )
 
         keyed = [(entry, entry_key(entry)) for entry in entries]
-        fixed = {key for entry, key in keyed if not entry.identity_heading_choices}
+        fixed = Counter()
+        for entry, key in keyed:
+            if not key[4]:
+                fixed[key] += entry.occurrences
+
         reusable = defaultdict(list)
-        if any(entry.identity_heading_choices for entry, _ in keyed):
-            for key in prior.keys() - fixed:
+        spare_occurrences = {}
+        if any(key[4] for _, key in keyed):
+            for key, locations in prior.items():
+                if key[4]:
+                    continue
+                if key in fixed:
+                    spare = locations.total() - fixed[key]
+                    if spare <= 0:
+                        continue
+                    spare_occurrences[key] = spare
                 reusable[key[0], key[1], key[3]].append(key)
 
-        groups = defaultdict(Counter)
+        matched = []
+        reuse_demand = Counter()
         for entry, key in keyed:
-            choices = entry.identity_heading_choices
-            if choices:
-                matches = [
-                    previous
-                    for previous in reusable.get((key[0], key[1], key[3]), ())
-                    if len(previous[2]) == len(choices)
-                    and all(label in options for label, options in zip(previous[2], choices))
-                ]
-                if len(matches) == 1:
-                    key = matches[0]
+            choices = key[4]
+            candidates = [
+                previous
+                for previous in reusable.get((key[0], key[1], key[3]), ())
+                if choices and len(previous[2]) == len(choices)
+                and all(label in options for label, options in zip(previous[2], choices))
+            ]
+            previous = candidates[0] if len(candidates) == 1 else None
+            if previous is not None:
+                reuse_demand[previous] += entry.occurrences
+            matched.append((entry, key, previous))
+
+        groups = defaultdict(Counter)
+        for entry, key, previous in matched:
+            # Use spare occurrences together or leave them unresolved. Assigning
+            # some by iteration order would make markup reordering change IDs.
+            if previous is not None and (
+                previous not in spare_occurrences or reuse_demand[previous] <= spare_occurrences[previous]
+            ):
+                key = previous
             groups[key][tuple(entry.heading_path)] += entry.occurrences
         return groups
 
@@ -548,19 +574,20 @@ def _directory_entry_items(
                 if _missing_directory_context(prior_key, key):
                     ambiguous.update((prior_key, key))
         for key in sorted(old.keys() | now.keys()):
-            target, label, headings, context = key
+            target, label, headings, context, choices = key
             state = "existing"
             locations = now.get(key)
-            if key not in now:
+            if locations is None:
                 if key in ambiguous:
                     continue
                 state = "missing"
                 locations = old[key]
             elif prior is not None and key not in old and key not in ambiguous:
                 state = "new"
-            identity = json.dumps(
-                [snapshot.scope_id, parent, key if context else key[:3]], ensure_ascii=False
-            )
+            identity_parts = [snapshot.scope_id, parent, key[:4] if context else key[:3]]
+            if choices:
+                identity_parts.append(choices)
+            identity = json.dumps(identity_parts, ensure_ascii=False)
             observed_locations = [
                 {"heading_path": list(path), "occurrences": count}
                 for path, count in sorted(locations.items())

@@ -1497,6 +1497,171 @@ def test_scope_heading_link_wrapping_preserves_the_visible_period(directory_mark
     assert retained["item_state"] == "existing"
 
 
+@pytest.mark.parametrize("compatible", [True, False])
+def test_scope_checks_ambiguous_period_choices_in_their_heading_positions(
+    directory_markup_replay, compatible,
+):
+    def period(label):
+        return f'<a href="/period">{label}</a>'
+
+    def section(title, *, research):
+        child = "<h3>Research</h3>" if research else ""
+        return (
+            f"<section><h2>{title}</h2>{child}"
+            '<ul><li><a href="/bulletin">Bulletin</a></li></ul></section>'
+        )
+
+    def bulletins(manifest):
+        return [
+            row for row in manifest["extensions"]["directory_entries"]
+            if row["anchor_text"] == "Bulletin"
+        ]
+
+    first = directory_markup_replay(
+        section(period("June"), research=compatible)
+        + section(period("July"), research=compatible),
+        bootstrap=True,
+    )
+    labels = ("June", "July") if compatible else ("August", "September")
+    current = directory_markup_replay(
+        section(" ".join(map(period, labels)), research=compatible)
+    )
+    rows = bulletins(current)
+    if compatible:
+        row, = rows
+        assert row["item_state"] == "existing"
+        assert row["identity_heading_path"] == ["Reports", "June", "Research"]
+        assert row["locations"] == [{
+            "heading_path": ["Reports", "June", "June July", "Research"], "occurrences": 1,
+        }]
+        reordered = directory_markup_replay(
+            section(" ".join(map(period, reversed(labels))), research=True)
+        )
+        reobserved, = bulletins(reordered)
+        assert reobserved["entry_id"] == row["entry_id"]
+        assert reobserved["item_state"] == "existing"
+    else:
+        assert sorted(row["item_state"] for row in rows) == ["missing", "missing", "new"]
+        assert {row["entry_id"] for row in rows if row["item_state"] == "missing"} == {
+            row["entry_id"] for row in bulletins(first)
+        }
+
+
+def test_scope_reuses_a_prior_duplicate_occurrence_after_translation(directory_markup_replay, tmp_path):
+    period = '<a href="/july">July 2025</a>'
+    translation = '<a href="/july">Chinese summary</a>'
+    listing = '<ul><li><a href="/bulletin">Bulletin</a></li></ul>'
+
+    def section(title):
+        return f"<section><h2>{title}</h2>{listing}</section>"
+
+    baseline = section(period) * 2
+    update = section(period) + section(f"{period} {translation}")
+    first = directory_markup_replay(baseline, bootstrap=True)
+    current = directory_markup_replay(update)
+    rows = current["extensions"]["directory_entries"]
+    assert len(rows) == 3
+    assert {row["anchor_text"]: row["item_state"] for row in rows} == {
+        "Bulletin": "existing", "July 2025": "existing", "Chinese summary": "new",
+    }
+    original_ids = {
+        row["anchor_text"]: row["entry_id"]
+        for row in first["extensions"]["directory_entries"]
+    }
+    for row in rows:
+        if row["anchor_text"] == "Chinese summary":
+            continue
+        assert row["entry_id"] == original_ids[row["anchor_text"]]
+        assert row["locations"] == [
+            {"heading_path": ["Reports", "June", "July 2025"], "occurrences": 1},
+            {"heading_path": ["Reports", "June", "July 2025 Chinese summary"], "occurrences": 1},
+        ]
+
+    replayed = directory_markup_replay(update)
+    reordered = directory_markup_replay(section(f"{translation} {period}") + section(period))
+    for result in (replayed, reordered):
+        observed = result["extensions"]["directory_entries"]
+        assert {row["entry_id"] for row in observed} == {row["entry_id"] for row in rows}
+        assert all(row["item_state"] == "existing" for row in observed)
+    historical = staged_workflow.export_manifest(
+        scope_path=tmp_path / "scope.yaml", run_id=rows[0]["run_id"],
+        manifest_json_path=tmp_path / "historical.json",
+        yaml_path=tmp_path / "historical.yaml",
+        report_path=tmp_path / "historical.md",
+    ).manifest_json
+    assert historical["extensions"]["directory_entries"] == rows
+
+
+def _linked_period_section(*labels):
+    title = " ".join(f'<a href="/period">{label}</a>' for label in labels)
+    return (
+        f"<section><h2>{title}</h2><h3>Research</h3>"
+        '<ul><li><a href="/bulletin">Bulletin</a></li></ul></section>'
+    )
+
+
+def _bulletin_directory_rows(manifest):
+    return [
+        row for row in manifest["extensions"]["directory_entries"]
+        if row["anchor_text"] == "Bulletin"
+    ]
+
+
+def test_scope_detects_a_disjoint_ambiguous_period_replacement(directory_markup_replay):
+    july = _linked_period_section("July 2025", "Juillet 2025")
+    august = _linked_period_section("August 2025", "Aout 2025")
+    first, = _bulletin_directory_rows(directory_markup_replay(july, bootstrap=True))
+    rows = _bulletin_directory_rows(directory_markup_replay(august))
+    assert len(rows) == 2
+    by_state = {row["item_state"]: row for row in rows}
+    assert set(by_state) == {"missing", "new"}
+    assert by_state["missing"]["entry_id"] == first["entry_id"]
+    assert by_state["new"]["entry_id"] != first["entry_id"]
+    assert by_state["new"]["locations"][0]["heading_path"][-2] == "August 2025 Aout 2025"
+
+    # A shared candidate makes the later observation compatible without deciding
+    # which of the possible titles provides its identity.
+    overlap = _linked_period_section("August 2025", "Agosto 2025")
+    reobserved, = _bulletin_directory_rows(directory_markup_replay(overlap))
+    assert reobserved["item_state"] == "existing"
+    assert reobserved["locations"][0]["heading_path"][-2] == "August 2025 Agosto 2025"
+
+
+def test_scope_keeps_disjoint_unresolved_periods_separate(directory_markup_replay, tmp_path):
+    june = _linked_period_section("June 2025", "Juin 2025")
+    july = _linked_period_section("July 2025", "Juillet 2025")
+    first = directory_markup_replay(june + july, bootstrap=True)
+    baseline_rows = _bulletin_directory_rows(first)
+    assert len(baseline_rows) == 2
+    assert all(row["item_state"] == "existing" for row in baseline_rows)
+    by_title = {row["heading_path"][-2]: row for row in baseline_rows}
+    june_id = by_title["June 2025 Juin 2025"]["entry_id"]
+    july_id = by_title["July 2025 Juillet 2025"]["entry_id"]
+    assert june_id != july_id
+    assert all(row["locations"][0]["occurrences"] == 1 for row in baseline_rows)
+
+    reordered = directory_markup_replay(
+        _linked_period_section("Juillet 2025", "July 2025")
+        + _linked_period_section("Juin  2025", "June 2025")
+    )
+    reordered_rows = _bulletin_directory_rows(reordered)
+    assert {row["entry_id"]: row["item_state"] for row in reordered_rows} == {
+        june_id: "existing", july_id: "existing",
+    }
+
+    removed = directory_markup_replay(june)
+    assert {row["entry_id"]: row["item_state"] for row in _bulletin_directory_rows(removed)} == {
+        june_id: "existing", july_id: "missing",
+    }
+    historical = staged_workflow.export_manifest(
+        scope_path=tmp_path / "scope.yaml", run_id=baseline_rows[0]["run_id"],
+        manifest_json_path=tmp_path / "historical.json",
+        yaml_path=tmp_path / "historical.yaml",
+        report_path=tmp_path / "historical.md",
+    ).manifest_json
+    assert historical["extensions"]["directory_entries"] == first["extensions"]["directory_entries"]
+
+
 def test_scope_legacy_ambiguity_still_starts_a_fresh_baseline(directory_markup_replay, tmp_path):
     prefix = "https://example.com/report?year=2025"
     report = f'<a href="{prefix}&amp;edition=june">Report</a>'

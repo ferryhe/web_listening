@@ -452,6 +452,17 @@ class TrackedPage(BaseModel):
     latest_hash: str = ""
 
 
+class DirectoryEntry(BaseModel):
+    target_url: str
+    anchor_text: str
+    heading_path: list[str]
+    context_text: str = ""
+    identity_heading_path: list[str] | None = None
+    identity_heading_choices: list[list[str]] = Field(default_factory=list)
+    occurrences: int = Field(default=1, ge=1)
+    relative_xhtml_href: bool = False
+
+
 class PageSnapshot(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -472,6 +483,7 @@ class PageSnapshot(BaseModel):
     final_url: str = ""
     status_code: Optional[int] = None
     links: List[str] = Field(default_factory=list)
+    directory_entries: list[DirectoryEntry] | None = None
 
     @field_validator("metadata_json", mode="before")
     @classmethod

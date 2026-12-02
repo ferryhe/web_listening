@@ -1817,6 +1817,7 @@ class Storage:
                 final_url TEXT DEFAULT '',
                 status_code INTEGER,
                 links TEXT DEFAULT '[]',
+                directory_entries TEXT,
                 FOREIGN KEY (scope_id) REFERENCES crawl_scopes(id),
                 FOREIGN KEY (page_id) REFERENCES tracked_pages(id),
                 FOREIGN KEY (run_id) REFERENCES crawl_runs(id)
@@ -1946,6 +1947,7 @@ class Storage:
             "file_observations", "tracked_local_path", "TEXT DEFAULT ''"
         )
         self._ensure_column("page_snapshots", "attempt_id", "TEXT")
+        self._ensure_column("page_snapshots", "directory_entries", "TEXT")
         self._ensure_column("file_observations", "attempt_id", "TEXT")
         self._ensure_column(
             "artifact_versions", "mime_type", "TEXT NOT NULL DEFAULT ''"
@@ -3052,14 +3054,23 @@ class Storage:
                 "links": redact_persisted_value(snapshot.links),
             }
         )
+        directory_entries = (
+            json.dumps(
+                redact_persisted_value(
+                    [entry.model_dump() for entry in snapshot.directory_entries]
+                )
+            )
+            if snapshot.directory_entries is not None
+            else None
+        )
         now = datetime.now(timezone.utc).isoformat()
         cur = self.conn.execute(
             """
             INSERT INTO page_snapshots (
                 scope_id, page_id, run_id, captured_at, content_hash, raw_html, cleaned_html,
                 content_text, markdown, fit_markdown, metadata_json, fetch_mode,
-                final_url, status_code, links, attempt_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                final_url, status_code, links, attempt_id, directory_entries
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 snapshot.scope_id,
@@ -3078,6 +3089,7 @@ class Storage:
                 snapshot.status_code,
                 json.dumps(snapshot.links),
                 snapshot.attempt_id,
+                directory_entries,
             ),
         )
         self._commit()
@@ -3129,6 +3141,7 @@ class Storage:
             final_url=row["final_url"] or "",
             status_code=row["status_code"],
             links=json.loads(row["links"] or "[]"),
+            directory_entries=json.loads(row["directory_entries"] or "null"),
         )
 
     def add_page_edge(self, edge: PageEdge) -> PageEdge:

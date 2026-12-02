@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
@@ -10,6 +11,7 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
@@ -373,6 +375,1363 @@ def test_bootstrap_and_run_reuse_exact_ordered_tracking_query_seed(
 
     assert transport.requests.count(seed_url) == 2
     assert sanitized_url not in transport.requests
+
+
+def test_scope_cli_replays_directory_entries_by_run(tmp_path: Path, monkeypatch) -> None:
+    parent = "https://example.com/directory"
+    other_parent = f"{parent}/second"
+    report = "https://example.com/reports/greater-china"
+    bulletin = "https://example.com/reports/intelligence-bulletin"
+    fixtures = Path(__file__).parent / "fixtures"
+    a = (fixtures / "directory_entries_a.html").read_text(encoding="utf-8")
+    b = (fixtures / "directory_entries_b.html").read_text(encoding="utf-8")
+    other_link = '<p><a href="/directory/second">Other directory</a></p>'
+    plan = replace(_scope_plan(seed_url=parent), allowed_page_prefixes=["/directory"], max_depth=1)
+    plan = replace(
+        plan,
+        scope_fingerprint=compute_scope_fingerprint(
+            seed_url=plan.seed_url,
+            allowed_page_prefixes=plan.allowed_page_prefixes,
+            allowed_file_prefixes=plan.allowed_file_prefixes,
+            fetch_mode=plan.fetch_mode,
+        ),
+    )
+    scope_path, profile_path = _write_authority(tmp_path, plan)
+    db_path = tmp_path / "state.db"
+
+    def html_response(html):
+        return 200, html.encode(), {"content-type": "text/html"}
+
+    transport = _Transport(
+        {
+            "https://example.com/robots.txt": (404, b"", {}),
+            other_parent: html_response(
+                '<main><h1>Other directory</h1><a href="/reports/greater-china">'
+                'AI Impact on Insurance Industries in Greater China</a></main>'
+            ),
+        }
+    )
+    monkeypatch.setattr(staged_workflow.settings, "db_path", db_path)
+    monkeypatch.setattr(staged_workflow.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(
+        staged_workflow,
+        "_compile_acquisition_gateway",
+        lambda *args, **kwargs: _governed_gateway(transport),
+    )
+    runner = CliRunner()
+
+    def invoke(command, *options, code=0):
+        result = runner.invoke(
+            cli_app, [command, "--scope-path", str(scope_path), "--json", *options]
+        )
+        assert result.exit_code == code, (result.output, result.exception)
+        return json.loads(result.stdout)
+
+    def export(run_id):
+        path = tmp_path / "manifest.json"
+        delivery = invoke(
+            "export-manifest", "--run-id", str(run_id),
+            "--manifest-json-path", str(path),
+            "--yaml-path", str(tmp_path / "manifest.yaml"),
+            "--report-path", str(tmp_path / "manifest.md"),
+        )
+        assert delivery["job"]["run_id"] == run_id
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        assert payload["schema_version"] == "web-listening-manifest.v1"
+        assert payload["run"]["run_id"] == f"run-{run_id}"
+        return payload
+
+    def observe(html, *, command="run-scope", with_other=True, code=0):
+        if with_other:
+            html = html.replace("</main>", f"{other_link}</main>")
+        transport.responses[parent] = html_response(html)
+        delivery = invoke(
+            command, "--acquisition-profile-path", str(profile_path),
+            "--report-path", str(tmp_path / "run.md"), code=code,
+        )
+        run_id = delivery["job"]["run_id"]
+        assert run_id is not None, delivery
+        return run_id, export(run_id)
+
+    def entries(payload, url):
+        return [
+            item for item in payload["extensions"].get("directory_entries", [])
+            if item["target_url"] == url
+        ]
+
+    def old_items(payload, url):
+        return [item for item in payload["discovered_items"] if item["url"] == url]
+
+    _, baseline = observe(a, command="bootstrap-scope")
+    _, replay = observe(a)
+    b_id, updated = observe(b)
+    repeated_id, repeated = observe(b)
+
+    original, = old_items(baseline, report)
+    old_client, = old_items(updated, report)
+    assert old_client["item_id"] == original["item_id"]
+    assert old_client["title"] is None and old_client["item_state"] == "existing"
+    assert {item["parent_url"] for item in entries(baseline, report)} == {parent, other_parent}
+    assert all(item["item_state"] == "existing" for item in entries(baseline, report))
+    assert all(item["item_state"] == "existing" for item in entries(replay, report))
+
+    clue, = [
+        item
+        for item in updated["extensions"]["directory_entries"]
+        if item["item_state"] == "new"
+    ]
+    assert clue["target_url"] == report
+    assert clue["anchor_text"] == "New Translation Available!"
+    assert clue["heading_path"] == ["AI Research Reports", "July 2025"]
+    assert clue["parent_url"] == parent and clue["run_id"] == b_id
+    assert clue["snapshot_id"] != clue["prior_snapshot_id"]
+    row_ids = {item["entry_id"] for item in entries(updated, report)}
+    assert len(row_ids) == 3
+    current_bulletins = entries(updated, bulletin)
+    assert len({item["entry_id"] for item in current_bulletins}) == 2
+    assert {item["heading_path"][-1] for item in current_bulletins} == {"June 2025", "July 2025"}
+    assert {item["entry_id"] for item in entries(repeated, report)} == row_ids
+    assert all(item["item_state"] == "existing" for item in entries(repeated, report))
+
+    reordered = BeautifulSoup(b, "lxml")
+    june, july = reordered.find_all("section")
+    june.insert_before(july.extract())
+    july.h2.string = "July\n  2025"
+    july.a.string = "New\u00a0 Translation\n Available!"
+    _, reordered_payload = observe(str(reordered))
+    assert all(
+        item["item_state"] == "existing"
+        for item in reordered_payload["extensions"]["directory_entries"]
+    )
+    assert {item["entry_id"] for item in entries(reordered_payload, report)} == row_ids
+    assert all(item["item_state"] == "existing" for item in entries(reordered_payload, report))
+    assert {item["entry_id"] for item in entries(reordered_payload, bulletin)} == {
+        item["entry_id"] for item in current_bulletins
+    }
+
+    _, unvisited = observe(b, with_other=False)
+    assert len(entries(unvisited, report)) == 2
+    assert all(item["item_state"] == "existing" for item in entries(unvisited, report))
+    transport.responses[other_parent] = html_response("<main>Access denied</main>")
+    _, failed = observe(b, code=1)
+    assert len(entries(failed, report)) == 2
+    assert all(item["item_state"] == "existing" for item in entries(failed, report))
+
+    _, restored_a = observe(a, with_other=False)
+    removed, = [item for item in entries(restored_a, report) if item["item_state"] == "missing"]
+    assert removed["entry_id"] == clue["entry_id"]
+
+    june_only = BeautifulSoup(a, "lxml")
+    june_only.find_all("section")[1].decompose()
+    observe(str(june_only), with_other=False)
+    _, july_added = observe(a, with_other=False)
+    assert {
+        item["heading_path"][-1]: item["item_state"]
+        for item in entries(july_added, bulletin)
+    } == {"June 2025": "existing", "July 2025": "new"}
+
+    with closing(Storage(db_path)) as storage:
+        snapshot = next(
+            s for s in storage.list_page_snapshots_for_run(1, b_id)
+            if s.id == clue["snapshot_id"]
+        )
+        assert "New Translation Available!" in snapshot.raw_html
+        assert any(entry.anchor_text == clue["anchor_text"] for entry in snapshot.directory_entries)
+        after_repeat = next(
+            s for s in storage.list_page_snapshots_for_run(1, repeated_id)
+            if s.final_url == parent
+        )
+        assert after_repeat.id != snapshot.id
+
+    assert entries(export(b_id), report) == entries(updated, report)
+    assert transport.requests
+    assert set(transport.requests) <= {"https://example.com/robots.txt", parent, other_parent}
+
+
+@pytest.fixture
+def directory_markup_replay(tmp_path: Path, monkeypatch):
+    plan = replace(_scope_plan(max_pages=1), allowed_file_prefixes=["/downloads"])
+    plan = replace(
+        plan,
+        scope_fingerprint=compute_scope_fingerprint(
+            seed_url=plan.seed_url,
+            allowed_page_prefixes=plan.allowed_page_prefixes,
+            allowed_file_prefixes=plan.allowed_file_prefixes,
+            fetch_mode=plan.fetch_mode,
+        ),
+    )
+    scope_path, profile_path = _write_authority(tmp_path, plan)
+    transport = _Transport({"https://example.com/robots.txt": (404, b"", {})})
+    monkeypatch.setattr(staged_workflow.settings, "db_path", tmp_path / "state.db")
+    monkeypatch.setattr(staged_workflow.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(
+        staged_workflow,
+        "_compile_acquisition_gateway",
+        lambda *args, **kwargs: _governed_gateway(transport),
+    )
+    scope_args = {
+        "scope_path": scope_path,
+        "acquisition_profile_path": profile_path,
+        "report_path": tmp_path / "run.md",
+    }
+
+    def observe(markup, *, bootstrap=False, content_type="text/html"):
+        body = (
+            f"<main><h1>Reports</h1><h2>June</h2>{markup}</main>"
+            if content_type == "text/html"
+            else markup
+        )
+        transport.responses[plan.seed_url] = (
+            200, body.encode(), {"content-type": content_type}
+        )
+        result = (
+            staged_workflow.bootstrap_scope(**scope_args).results[0]
+            if bootstrap
+            else staged_workflow.run_scope(**scope_args).result
+        )
+        assert result.status == "completed"
+        manifest = staged_workflow.export_manifest(
+            scope_path=scope_path, run_id=result.run_id,
+            manifest_json_path=tmp_path / "manifest.json",
+            yaml_path=tmp_path / "manifest.yaml",
+            report_path=tmp_path / "manifest.md",
+        ).manifest_json
+        assert set(transport.requests) == {"https://example.com/robots.txt", plan.seed_url}
+        return manifest
+
+    return observe
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "labels"),
+    [
+        (
+            '<a href="/first"><h3>First card</h3></a>'
+            '<a href="/second"><h3>Second card</h3></a>',
+            '<a href="/second"><h3>Second card</h3></a>'
+            '<a href="/first"><h3>First card</h3></a>',
+            {"First card", "Second card"},
+        ),
+        (
+            '<a href="/report">Chinese<br>summary</a>'
+            '<a href="/card">Trans<span>lation</span></a>',
+            '<a href="/report"><div>Chinese</div><div>summary</div></a>'
+            '<a href="/card"><b>Trans</b>lation</a>',
+            {"Chinese summary", "Translation"},
+        ),
+    ],
+    ids=["linked-card-reorder", "equivalent-line-breaks"],
+)
+def test_scope_replays_equivalent_directory_markup(
+    directory_markup_replay, before: str, after: str, labels: set[str]
+) -> None:
+    original = directory_markup_replay(before, bootstrap=True)
+    updated = directory_markup_replay(after)
+    rows = updated["extensions"]["directory_entries"]
+    assert {(row["anchor_text"], row["item_state"]) for row in rows} == {
+        (label, "existing") for label in labels
+    }
+    assert all(row["heading_path"] == ["Reports", "June"] for row in rows)
+    assert {row["entry_id"] for row in rows} == {
+        row["entry_id"] for row in original["extensions"]["directory_entries"]
+    }
+    assert {row["item_id"]: row["item_state"] for row in updated["discovered_items"]} == {
+        row["item_id"]: row["item_state"] for row in original["discovered_items"]
+    }
+
+
+def test_scope_keeps_linked_list_titles_local(directory_markup_replay):
+    report = '<li><h3><a href="/report">Report</a></h3></li>'
+    companion = '<li><h3><a href="/companion">Companion</a></h3></li>'
+    translation = '<li><h3><a href="/report">Chinese summary</a></h3></li>'
+    bulletin = '<p><a href="/bulletin">Bulletin</a></p>'
+    directory_markup_replay(f"<ul>{report}{companion}</ul>{bulletin}", bootstrap=True)
+    updated = directory_markup_replay(f"<ul>{report}{companion}{translation}</ul>{bulletin}")
+    rows = updated["extensions"]["directory_entries"]
+    assert {(row["anchor_text"], row["item_state"]) for row in rows} == {
+        ("Report", "existing"), ("Companion", "existing"),
+        ("Chinese summary", "new"), ("Bulletin", "existing"),
+    }
+    assert all(row["heading_path"] == ["Reports", "June"] for row in rows)
+
+    linked_title = '<li><a href="/report"><h3>Report</h3></a></li>'
+    reordered = directory_markup_replay(
+        f"<ul>{translation}{linked_title}{companion}</ul>{bulletin}"
+    )
+    reordered_rows = reordered["extensions"]["directory_entries"]
+    assert {row["entry_id"] for row in reordered_rows} == {row["entry_id"] for row in rows}
+    assert all(row["item_state"] == "existing" for row in reordered_rows)
+
+
+def test_scope_keeps_div_card_titles_with_their_links(directory_markup_replay):
+    report = '<div><h3>Report card</h3><p><a href="/report">Read report</a></p></div>'
+    companion = '<div><h3>Companion card</h3><a href="/companion">Companion</a></div>'
+    translation = '<div><h3>Translation card</h3><a href="/report">Chinese summary</a></div>'
+    bulletin = '<p><a href="/bulletin">Bulletin</a></p>'
+    directory_markup_replay(report + companion + bulletin, bootstrap=True)
+    updated = directory_markup_replay(report + companion + translation + bulletin)
+    rows = updated["extensions"]["directory_entries"]
+    assert {(row["anchor_text"], row["item_state"]) for row in rows} == {
+        ("Read report", "existing"), ("Companion", "existing"),
+        ("Chinese summary", "new"), ("Bulletin", "existing"),
+    }
+    assert {row["anchor_text"]: row["heading_path"][2:] for row in rows} == {
+        "Read report": ["Report card"],
+        "Companion": ["Companion card"],
+        "Chinese summary": ["Translation card"],
+        "Bulletin": [],
+    }
+    assert all(row["heading_path"][:2] == ["Reports", "June"] for row in rows)
+    reordered = directory_markup_replay(translation + companion + report + bulletin)
+    reordered_rows = reordered["extensions"]["directory_entries"]
+    assert {row["entry_id"] for row in reordered_rows} == {row["entry_id"] for row in rows}
+    assert all(row["item_state"] == "existing" for row in reordered_rows)
+
+
+def test_scope_keeps_soa_style_list_period_text(directory_markup_replay):
+    path = Path(__file__).parent / "fixtures" / "directory_entries_soa_periods.html"
+    markup = path.read_text(encoding="utf-8")
+    baseline = BeautifulSoup(markup, "lxml")
+    baseline.find_all("li")[1].decompose()
+    first = directory_markup_replay(str(baseline.ul), bootstrap=True)
+
+    source = BeautifulSoup(markup, "lxml")
+    updated = directory_markup_replay(str(source.ul))
+    rows = updated["extensions"]["directory_entries"]
+    assert len(rows) == 2 and len({row["entry_id"] for row in rows}) == 2
+    assert {row["context_text"]: row["item_state"] for row in rows} == {
+        "June 2025": "existing", "July 2025": "new",
+    }
+    assert {row["anchor_text"] for row in rows} == {"Actuarial Intelligence Bulletin"}
+    assert len(updated["discovered_items"]) == 1
+    assert updated["discovered_items"][0]["item_id"] == first["discovered_items"][0]["item_id"]
+
+    june, july = source.find_all("li")
+    june.insert_before(july.extract())
+    july.b.string = "July\n  2025"
+    reordered_markup = str(source.ul).replace("Example synopsis for July.", "Updated synopsis.")
+    reordered = directory_markup_replay(reordered_markup)["extensions"]["directory_entries"]
+    assert {row["entry_id"] for row in reordered} == {row["entry_id"] for row in rows}
+    assert all(row["item_state"] == "existing" for row in reordered)
+    assert "synopsis" not in json.dumps(reordered)
+
+    july.b.decompose()
+    incomplete = directory_markup_replay(str(source.ul))["extensions"]["directory_entries"]
+    assert {row.get("context_text") for row in incomplete} == {"June 2025", None}
+    assert all(row["item_state"] == "existing" for row in incomplete)
+
+
+def _use_legacy_directory_snapshot(tmp_path, manifest):
+    row = manifest["extensions"]["directory_entries"][0]
+    with closing(Storage(tmp_path / "state.db")) as storage:
+        prior, = storage.list_page_snapshots_for_run(1, row["run_id"])
+        storage.conn.execute(
+            "UPDATE page_snapshots SET directory_entries = NULL WHERE id = ?", (prior.id,)
+        )
+        storage.conn.commit()
+    return prior
+
+
+@pytest.mark.parametrize("query", ["", "?lang=en&edition=2025"], ids=["fragment", "query-and-fragment"])
+def test_scope_reconciles_legacy_links_with_fragment_entities(
+    directory_markup_replay, tmp_path, query: str
+):
+    target = f"https://example.com/reports/report.pdf{query}#page=7&zoom=100"
+    href = target.replace("&", "&amp;")
+    original = f'<a href="{href}">Report</a>'
+    baseline = directory_markup_replay(original, bootstrap=True)
+    prior = _use_legacy_directory_snapshot(tmp_path, baseline)
+    assert "#page=7&amp%3Bzoom=100" in prior.raw_html
+    assert prior.links == [target]
+
+    updated = directory_markup_replay(original + f'<a href="{href}">中文摘要</a>')
+    old_url, = baseline["discovered_items"]
+    new_url, = updated["discovered_items"]
+    assert new_url["item_id"] == old_url["item_id"]
+    assert new_url["url"] == target and new_url["item_state"] == "existing"
+    rows = updated["extensions"]["directory_entries"]
+    assert {row["anchor_text"]: row["item_state"] for row in rows} == {
+        "Report": "existing", "中文摘要": "new",
+    }
+    assert {row["prior_snapshot_id"] for row in rows} == {prior.id}
+
+
+@pytest.mark.parametrize(
+    ("escape", "legacy_fragment"),
+    [("&#38;", "38%3B"), ("&#x26;", "x26%3B")],
+    ids=["decimal", "hex"],
+)
+def test_scope_reconciles_legacy_numeric_query_entities(
+    directory_markup_replay, tmp_path, escape, legacy_fragment
+):
+    target = "https://example.com/reports/report.pdf?year=2025&edition=june&language=en"
+    href = target.replace("&", escape)
+    original = f'<a href="{href}">Report</a>'
+    baseline = directory_markup_replay(original, bootstrap=True)
+    prior = _use_legacy_directory_snapshot(tmp_path, baseline)
+    assert f"year=2025#{legacy_fragment}edition=june" in prior.raw_html
+    assert prior.links == [target]
+
+    updated = directory_markup_replay(original + f'<a href="{href}">中文摘要</a>')
+    rows = updated["extensions"]["directory_entries"]
+    assert {row["anchor_text"]: row["item_state"] for row in rows} == {
+        "Report": "existing", "中文摘要": "new",
+    }
+    assert {row["target_url"] for row in rows} == {target}
+    assert {row["prior_snapshot_id"] for row in rows} == {prior.id}
+    assert [row["item_id"] for row in updated["discovered_items"]] == [
+        row["item_id"] for row in baseline["discovered_items"]
+    ]
+
+
+@pytest.mark.parametrize("hidden", ["hidden", 'style="visibility:hidden"'])
+def test_scope_ignores_hidden_links_when_scoping_month_headings(
+    directory_markup_replay, hidden,
+):
+    bulletin = '<p><a href="/bulletin">Bulletin</a></p>'
+    baseline = directory_markup_replay(
+        f"<div><h2>July</h2></div>{bulletin}", bootstrap=True
+    )
+    original, = baseline["extensions"]["directory_entries"]
+    assert original["heading_path"] == ["Reports", "July"]
+
+    edited = directory_markup_replay(
+        f'<div><h2>July</h2><a {hidden} href="/editor">Edit</a></div>{bulletin}'
+    )
+    visible, = edited["extensions"]["directory_entries"]
+    assert visible["entry_id"] == original["entry_id"]
+    assert visible["item_state"] == "existing"
+    assert visible["heading_path"] == ["Reports", "July"]
+    assert {row["url"]: row["item_state"] for row in edited["discovered_items"]} == {
+        "https://example.com/bulletin": "existing",
+        "https://example.com/editor": "new",
+    }
+
+
+def test_scope_keeps_heading_wrapper_context_when_translation_is_added(directory_markup_replay):
+    heading = "<h2>July</h2><p>July research reports</p>"
+    original_links = (
+        '<ul><li><a href="/report">Report</a></li>'
+        '<li><a href="/bulletin">Bulletin</a></li></ul>'
+    )
+    start = directory_markup_replay(f"<div>{heading}</div>{original_links}", bootstrap=True)
+    translated = '<p><a href="/report">Chinese summary</a></p>'
+    updated = directory_markup_replay(f"<div>{heading}{translated}</div>{original_links}")
+    rows = updated["extensions"]["directory_entries"]
+    assert {row["anchor_text"]: row["item_state"] for row in rows} == {
+        "Report": "existing", "Bulletin": "existing", "Chinese summary": "new",
+    }
+    assert len(rows) == 3
+    assert all(row["heading_path"] == ["Reports", "July"] for row in rows)
+    assert {row["entry_id"] for row in rows if row["item_state"] == "existing"} == {
+        row["entry_id"] for row in start["extensions"]["directory_entries"]
+    }
+    assert {row["item_id"] for row in updated["discovered_items"]} == {
+        row["item_id"] for row in start["discovered_items"]
+    }
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "wrapped"])
+def test_scope_preserves_sibling_month_lists_without_sections(directory_markup_replay, wrapped):
+    entries = '<ul><li><a href="/bulletin">Bulletin</a></li></ul>'
+
+    def period(name: str):
+        heading = f'<h2><a href="/{name.lower()}">{name} period</a></h2>'
+        return (f"<div>{heading}</div>" if wrapped else heading) + entries
+
+    june, july = period("June"), period("July")
+    start = directory_markup_replay(june + july, bootstrap=True)
+    replay = directory_markup_replay(july + june)
+
+    def bulletins(manifest):
+        return [
+            row for row in manifest["extensions"]["directory_entries"]
+            if row["anchor_text"] == "Bulletin"
+        ]
+
+    rows = bulletins(replay)
+    expected_paths = {
+        ("Reports", "June period"), ("Reports", "July period"),
+    }
+    if wrapped:
+        row, = rows
+        assert {
+            tuple(location["heading_path"]) for location in row["locations"]
+        } == expected_paths
+    else:
+        assert {tuple(row["identity_heading_path"]) for row in rows} == expected_paths
+        replaced = directory_markup_replay(july + period("August"))
+        assert {
+            row["identity_heading_path"][-1]: row["item_state"] for row in bulletins(replaced)
+        } == {"June period": "missing", "July period": "existing", "August period": "new"}
+    assert {row["entry_id"] for row in rows} == {row["entry_id"] for row in bulletins(start)}
+    assert all(row["item_state"] == "existing" for row in rows)
+    assert sum(row["url"] == "https://example.com/bulletin" for row in replay["discovered_items"]) == 1
+
+
+def test_scope_detects_replacement_of_a_labeled_soa_period(directory_markup_replay):
+    path = Path(__file__).parent / "fixtures" / "directory_entries_soa_periods.html"
+    june, july = BeautifulSoup(path.read_text(encoding="utf-8"), "lxml").find_all("li")
+    start = directory_markup_replay(f"<ul>{june}</ul>", bootstrap=True)
+    replacement = directory_markup_replay(f"<ul>{july}</ul>")
+    rows = replacement["extensions"]["directory_entries"]
+    assert {row["context_text"]: row["item_state"] for row in rows} == {
+        "June 2025": "missing", "July 2025": "new",
+    }
+    assert {row["item_id"] for row in replacement["discovered_items"]} == {
+        row["item_id"] for row in start["discovered_items"]
+    }
+
+
+def test_scope_retains_paragraph_ids_when_title_wrapper_gets_translation(directory_markup_replay):
+    heading = "<div><h2>July</h2></div>"
+    links = '<p><a href="/report">Report</a> <a href="/bulletin">Bulletin</a></p>'
+    first = directory_markup_replay(heading + links, bootstrap=True)
+    changed = '<div><h2>July</h2><p><a href="/report">Chinese summary</a></p></div>'
+    second = directory_markup_replay(changed + links)
+    rows = second["extensions"]["directory_entries"]
+    assert len(rows) == 3
+    existing = {row["entry_id"] for row in rows if row["item_state"] == "existing"}
+    assert existing == {row["entry_id"] for row in first["extensions"]["directory_entries"]}
+    assert [(row["anchor_text"], row["item_state"]) for row in rows if row["item_state"] != "existing"] == [
+        ("Chinese summary", "new")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("extra", "new_labels"),
+    [
+        ('<div><h3>Other card</h3><a href="/other">Other</a></div>', {"Other"}),
+        ('<div hidden><h3>Other card</h3><a href="/other">Other</a></div>', set()),
+    ],
+    ids=["visible-card", "hidden-block"],
+)
+def test_scope_retains_ids_when_title_wrapper_list_adjacency_changes(
+    directory_markup_replay, extra, new_labels,
+):
+    heading = "<div><h2>July</h2><p>Introduction</p></div>"
+    links = '<ul><li><a href="/bulletin">Bulletin</a></li></ul>'
+    first = directory_markup_replay(heading + links, bootstrap=True)
+    second = directory_markup_replay(heading + extra + links)
+    original, = first["extensions"]["directory_entries"]
+    rows = second["extensions"]["directory_entries"]
+    bulletin, = [row for row in rows if row["anchor_text"] == "Bulletin"]
+    assert bulletin["entry_id"] == original["entry_id"]
+    assert bulletin["item_state"] == "existing"
+    assert {row["anchor_text"] for row in rows if row["item_state"] == "new"} == new_labels
+    assert all(row["item_state"] != "missing" for row in rows)
+
+
+def test_scope_groups_weak_heading_locations_without_dropping_occurrences(directory_markup_replay):
+    link = '<p><a href="/bulletin">Bulletin</a></p>'
+    first_group = f"<div><h3>Research group</h3>{link}{link}</div>"
+    second_group = f"<div><h3>Bulletin group</h3>{link}</div>"
+    first = directory_markup_replay(first_group + second_group, bootstrap=True)
+    second = directory_markup_replay(second_group + first_group)
+    row, = second["extensions"]["directory_entries"]
+    assert row["entry_id"] == first["extensions"]["directory_entries"][0]["entry_id"]
+    assert row["item_state"] == "existing"
+    assert row["locations"] == [
+        {"heading_path": ["Reports", "June", "Bulletin group"], "occurrences": 1},
+        {"heading_path": ["Reports", "June", "Research group"], "occurrences": 2},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [
+        ("application/rss+xml", '<?xml version="1.0"?><rss><channel><title>Feed</title>'
+         '<item><title>Item</title><link>https://example.com/other</link></item></channel></rss>'),
+        ("text/plain", "Plain text without a directory."),
+        ("text/plain", '<p>Text example <a href="/other">Other</a></p>'),
+    ],
+    ids=["rss", "plain-text", "plain-text-with-markup"],
+)
+def test_scope_skips_unsupported_snapshots_when_comparing_html(directory_markup_replay, content_type, body):
+    report = '<a href="/report">Report</a>'
+    first = directory_markup_replay(report, bootstrap=True)
+    unsupported = directory_markup_replay(body, content_type=content_type)
+    updated = directory_markup_replay(report + '<a href="/report">Chinese summary</a>')
+    assert "directory_entries" not in unsupported["extensions"]
+    rows = updated["extensions"]["directory_entries"]
+    assert {row["anchor_text"]: row["item_state"] for row in rows} == {
+        "Report": "existing", "Chinese summary": "new",
+    }
+    original, = first["extensions"]["directory_entries"]
+    assert {row["prior_snapshot_id"] for row in rows} == {original["snapshot_id"]}
+    assert next(row["entry_id"] for row in rows if row["anchor_text"] == "Report") == original["entry_id"]
+
+
+@pytest.mark.parametrize(
+    "hidden", ["hidden", 'style="display:none"', 'style="visibility:hidden"'],
+    ids=["attribute", "display", "visibility"],
+)
+def test_scope_ignores_hidden_anchors_between_link_and_period(directory_markup_replay, hidden):
+    report = '<a href="/bulletin">Bulletin</a>'
+    period = "<br><b>July 2025</b><br>Example synopsis."
+    first = directory_markup_replay(f"<ul><li>{report}{period}</li></ul>", bootstrap=True)
+    edit = f'<a {hidden} href="/editor">Edit</a>'
+    second = directory_markup_replay(f"<ul><li>{report}{edit}{period}</li></ul>")
+
+    old_row, = first["extensions"]["directory_entries"]
+    new_row, = second["extensions"]["directory_entries"]
+    assert new_row["context_text"] == old_row["context_text"] == "July 2025"
+    assert new_row["entry_id"] == old_row["entry_id"]
+    assert new_row["item_state"] == "existing"
+    assert {row["url"]: row["item_state"] for row in second["discovered_items"]} == {
+        "https://example.com/bulletin": "existing", "https://example.com/editor": "new",
+    }
+
+
+@pytest.mark.parametrize("hidden", ["hidden", 'style="visibility:hidden"'])
+def test_scope_preserves_list_location_across_hidden_siblings(directory_markup_replay, hidden):
+    title = "<div><h2>July</h2><p>Introduction</p></div>"
+    listing = '<ul><li><a href="/bulletin">Bulletin</a></li></ul>'
+    first = directory_markup_replay(title + listing, bootstrap=True)
+    second = directory_markup_replay(title + f"<div {hidden}>Editor</div>" + listing)
+    original, = first["extensions"]["directory_entries"]
+    replay, = second["extensions"]["directory_entries"]
+    assert replay["entry_id"] == original["entry_id"]
+    assert replay["item_state"] == "existing"
+    assert replay["locations"] == original["locations"] == [
+        {"heading_path": ["Reports", "July"], "occurrences": 1}
+    ]
+
+
+@pytest.mark.parametrize("prefix", ["", "\ufeff"], ids=["xml-declaration", "bom"])
+def test_scope_replays_xhtml_documents_with_xml_declarations(directory_markup_replay, prefix):
+    alternate = "https://example.com/alternate.xml"
+
+    def document(extra=""):
+        return (
+            f'{prefix}<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Directory</title>'
+            f'<link rel="alternate" href="{alternate}"/></head>'
+            '<body><main><h1>Directory</h1><a href="/report">Report</a>'
+            f"{extra}</main></body></html>"
+        )
+
+    baseline = directory_markup_replay(document(), bootstrap=True, content_type="application/xhtml+xml")
+    replay = directory_markup_replay(document(), content_type="application/xhtml+xml")
+    updated = directory_markup_replay(
+        document('<a href="/report">Chinese summary</a>'), content_type="application/xhtml+xml"
+    )
+
+    original, = baseline["extensions"]["directory_entries"]
+    repeated, = replay["extensions"]["directory_entries"]
+    report_rows = {row["anchor_text"]: row for row in updated["extensions"]["directory_entries"]}
+    assert {label: row["item_state"] for label, row in report_rows.items()} == {
+        "Report": "existing", "Chinese summary": "new",
+    }
+    assert repeated["item_state"] == "existing"
+    assert original["entry_id"] == repeated["entry_id"] == report_rows["Report"]["entry_id"]
+    assert report_rows["Chinese summary"]["prior_snapshot_id"] == repeated["snapshot_id"]
+    assert {row["target_url"] for row in report_rows.values()} == {"https://example.com/report"}
+    expected_legacy_url = "https://example.com/report" if prefix else alternate
+    for manifest in (baseline, replay, updated):
+        url_row, = manifest["discovered_items"]
+        assert url_row["url"] == expected_legacy_url and url_row["item_state"] == "existing"
+        assert url_row["item_id"] == baseline["discovered_items"][0]["item_id"]
+
+
+@pytest.mark.parametrize(
+    ("href", "clue_state"),
+    [("/report", "new"), ("https://example.com/report?lang=en&amp;edition=june", "existing")],
+    ids=["relative", "uncorroborated-absolute"],
+)
+def test_scope_restores_legacy_xhtml_relative_anchor_evidence(
+    directory_markup_replay, tmp_path, href, clue_state,
+):
+    alternate = "https://example.com/alternate.xml"
+    head = (
+        '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><head>'
+        f'<link rel="alternate" href="{alternate}"/></head><body>'
+    )
+    original = f'<a href="{href}">Report</a>'
+    baseline = directory_markup_replay(
+        head + original + "</body></html>", bootstrap=True, content_type="application/xhtml+xml"
+    )
+    prior = _use_legacy_directory_snapshot(tmp_path, baseline)
+    assert prior.links == [alternate]
+    updated = directory_markup_replay(
+        head + original + f'<a href="{href}">Chinese summary</a></body></html>',
+        content_type="application/xhtml+xml",
+    )
+    rows = updated["extensions"]["directory_entries"]
+    assert {row["anchor_text"]: row["item_state"] for row in rows} == {
+        "Report": "existing", "Chinese summary": clue_state,
+    }
+    expected_prior = prior.id if clue_state == "new" else None
+    assert {row["prior_snapshot_id"] for row in rows} == {expected_prior}
+    url_row, = updated["discovered_items"]
+    assert url_row["url"] == alternate and url_row["item_state"] == "existing"
+
+
+def test_scope_uses_historical_capture_mime_to_skip_plain_text(directory_markup_replay, tmp_path):
+    report = '<a href="/report">Report</a>'
+    baseline = directory_markup_replay(report, bootstrap=True)
+    directory_markup_replay(
+        '<p>Text example <a href="/other">Other</a></p>', content_type="text/plain"
+    )
+    with closing(Storage(tmp_path / "state.db")) as storage:
+        plain = storage.list_scope_page_snapshots(1)[-1]
+        attempt = storage.get_acquisition_attempt(plain.attempt_id)
+        assert json.loads(attempt.canonical_json)["result"]["content"]["media_type"] == "text/plain"
+        plain.metadata_json.pop("directory_entries_unsupported")
+        storage.conn.execute(
+            "UPDATE page_snapshots SET metadata_json = ? WHERE id = ?",
+            (json.dumps(plain.metadata_json), plain.id),
+        )
+        storage.conn.commit()
+
+    latest = directory_markup_replay(report + '<a href="/report">Chinese summary</a>')
+    rows = latest["extensions"]["directory_entries"]
+    assert {row["anchor_text"]: row["item_state"] for row in rows} == {
+        "Report": "existing", "Chinese summary": "new",
+    }
+    prior, = baseline["extensions"]["directory_entries"]
+    assert {row["prior_snapshot_id"] for row in rows} == {prior["snapshot_id"]}
+
+
+def test_scope_accepts_explicit_html_with_text_before_the_first_tag(directory_markup_replay):
+    content_type = "text/html; charset=UTF-8"
+    report = 'Research directory <a href="/report">Report</a>'
+    baseline = directory_markup_replay(report, bootstrap=True, content_type=content_type)
+    updated = directory_markup_replay(
+        report + ' <a href="/report">Chinese summary</a>', content_type=content_type
+    )
+    original, = baseline["extensions"]["directory_entries"]
+    rows = updated["extensions"]["directory_entries"]
+    assert {row["anchor_text"]: row["item_state"] for row in rows} == {
+        "Report": "existing", "Chinese summary": "new",
+    }
+    assert {row["prior_snapshot_id"] for row in rows} == {original["snapshot_id"]}
+
+
+def test_scope_keeps_a_card_h2_out_of_other_locations(directory_markup_replay):
+    report = '<p><a href="/report">Report</a></p>'
+    card = '<div><h2>Other card</h2><a href="/card">Card link</a></div>'
+    first = directory_markup_replay(report, bootstrap=True)
+    added = directory_markup_replay(card + report)
+    reordered = directory_markup_replay(report + card)
+    original, = first["extensions"]["directory_entries"]
+    for manifest in (added, reordered):
+        by_label = {row["anchor_text"]: row for row in manifest["extensions"]["directory_entries"]}
+        assert by_label["Report"]["locations"] == original["locations"] == [
+            {"heading_path": ["Reports", "June"], "occurrences": 1}
+        ]
+        assert by_label["Report"]["entry_id"] == original["entry_id"]
+        assert by_label["Report"]["item_state"] == "existing"
+        assert by_label["Card link"]["heading_path"] == ["Reports", "June", "Other card"]
+
+
+def test_scope_keeps_adjacent_card_heading_out_of_list_location(directory_markup_replay):
+    report = '<ul><li><a href="/bulletin">Bulletin</a></li></ul>'
+    card = '<div><h2>Other card</h2><a href="/card">Card link</a></div>'
+    first = directory_markup_replay(report, bootstrap=True)
+    added = directory_markup_replay(card + report)
+    reordered = directory_markup_replay(report + card)
+    original, = first["extensions"]["directory_entries"]
+    for manifest in (added, reordered):
+        by_label = {row["anchor_text"]: row for row in manifest["extensions"]["directory_entries"]}
+        assert by_label["Bulletin"]["locations"] == original["locations"] == [
+            {"heading_path": ["Reports", "June"], "occurrences": 1}
+        ]
+        assert by_label["Bulletin"]["entry_id"] == original["entry_id"]
+        assert by_label["Bulletin"]["item_state"] == "existing"
+        assert by_label["Card link"]["heading_path"] == ["Reports", "June", "Other card"]
+
+
+def test_scope_distinguishes_periods_of_self_contained_lists(directory_markup_replay):
+    bulletin = '<ul><li><a href="/bulletin">Bulletin</a></li></ul>'
+    june = f"<div><h3>June 2025</h3>{bulletin}</div>"
+    july = f"<div><h3>July 2025</h3>{bulletin}</div>"
+    start = directory_markup_replay(june, bootstrap=True)
+    added = directory_markup_replay(june + july)
+    replay = directory_markup_replay(july + june)
+    removed = directory_markup_replay(july)
+
+    def by_period(manifest):
+        return {
+            row["identity_heading_path"][-1]: row
+            for row in manifest["extensions"]["directory_entries"]
+        }
+
+    assert [{period: row["item_state"] for period, row in by_period(run).items()}
+            for run in (start, added, replay, removed)] == [
+        {"June 2025": "existing"},
+        {"June 2025": "existing", "July 2025": "new"},
+        {"June 2025": "existing", "July 2025": "existing"},
+        {"June 2025": "missing", "July 2025": "existing"},
+    ]
+    assert {row["entry_id"] for row in by_period(added).values()} == {
+        row["entry_id"] for row in by_period(replay).values()
+    }
+    assert len(removed["discovered_items"]) == 1
+    assert removed["discovered_items"][0]["item_id"] == start["discovered_items"][0]["item_id"]
+
+
+def test_scope_keeps_linked_item_heading_from_rekeying_its_links(directory_markup_replay):
+    report = '<a href="/report">Report</a>'
+    brief = '<p><a href="/brief">Brief</a></p>'
+
+    def document(title):
+        return f"<ul><li><h3>{title}</h3>{brief}</li></ul>"
+
+    start = directory_markup_replay(document(report), bootstrap=True)
+    translated = document(report + ' <a href="/report">Chinese summary</a>')
+    updated = directory_markup_replay(translated)
+    replay = directory_markup_replay(translated)
+    baseline_ids = {
+        row["anchor_text"]: row["entry_id"] for row in start["extensions"]["directory_entries"]
+    }
+    rows = updated["extensions"]["directory_entries"]
+    assert len(rows) == 3
+    assert {row["anchor_text"]: row["item_state"] for row in rows} == {
+        "Report": "existing", "Brief": "existing", "Chinese summary": "new",
+    }
+    assert {
+        row["anchor_text"]: row["entry_id"]
+        for row in rows if row["item_state"] == "existing"
+    } == baseline_ids
+    assert all(row["item_state"] == "existing" for row in replay["extensions"]["directory_entries"])
+    assert {row["item_id"] for row in updated["discovered_items"]} == {
+        row["item_id"] for row in start["discovered_items"]
+    }
+
+
+def test_scope_keeps_the_soa_period_on_same_target_translated_links(directory_markup_replay):
+    path = Path(__file__).parent / "fixtures" / "directory_entries_soa_periods.html"
+    source = BeautifulSoup(path.read_text(encoding="utf-8"), "lxml")
+    start = directory_markup_replay(str(source.ul), bootstrap=True)
+    july = source.find_all("li")[1]
+    translated = source.new_tag("a", href=july.a["href"])
+    translated.string = "Chinese summary"
+    july.a.insert_after(translated)
+    updated = directory_markup_replay(str(source.ul))
+    replay = directory_markup_replay(str(source.ul))
+
+    rows = updated["extensions"]["directory_entries"]
+    assert {
+        (row["anchor_text"], row.get("context_text")): row["item_state"] for row in rows
+    } == {
+        ("Actuarial Intelligence Bulletin", "June 2025"): "existing",
+        ("Actuarial Intelligence Bulletin", "July 2025"): "existing",
+        ("Chinese summary", "July 2025"): "new",
+    }
+    assert {row["entry_id"] for row in rows if row["item_state"] == "existing"} == {
+        row["entry_id"] for row in start["extensions"]["directory_entries"]
+    }
+    assert {row["url"] for row in updated["discovered_items"]} == {
+        row["url"] for row in start["discovered_items"]
+    }
+    assert all(row["item_state"] == "existing" for row in replay["extensions"]["directory_entries"])
+    assert {row["entry_id"] for row in replay["extensions"]["directory_entries"]} == {
+        row["entry_id"] for row in rows
+    }
+
+
+def test_scope_retains_soa_period_when_same_target_links_use_a_line_break(directory_markup_replay):
+    path = Path(__file__).parent / "fixtures" / "directory_entries_soa_periods.html"
+    source = BeautifulSoup(path.read_text(encoding="utf-8"), "lxml")
+    june, july = source.find_all("li")
+    generic = f"<li>{june.a}</li>"
+    first = directory_markup_replay(f"<ul>{generic}{june}{july}</ul>", bootstrap=True)
+    translated = source.new_tag("a", href=july.a["href"])
+    translated.string = "Chinese summary"
+    july.a.insert_after(source.new_tag("br"), translated)
+    updated = directory_markup_replay(f"<ul>{generic}{june}{july}</ul>")
+    replay = directory_markup_replay(f"<ul>{generic}{june}{july}</ul>")
+
+    rows = updated["extensions"]["directory_entries"]
+    assert {
+        (row["anchor_text"], row.get("context_text")): row["item_state"] for row in rows
+    } == {
+        ("Actuarial Intelligence Bulletin", None): "existing",
+        ("Actuarial Intelligence Bulletin", "June 2025"): "existing",
+        ("Actuarial Intelligence Bulletin", "July 2025"): "existing",
+        ("Chinese summary", "July 2025"): "new",
+    }
+    assert {row["entry_id"] for row in rows if row["item_state"] == "existing"} == {
+        row["entry_id"] for row in first["extensions"]["directory_entries"]
+    }
+    assert {row["entry_id"] for row in replay["extensions"]["directory_entries"]} == {
+        row["entry_id"] for row in rows
+    }
+    assert all(row["item_state"] == "existing" for row in replay["extensions"]["directory_entries"])
+
+
+def test_scope_keeps_article_links_stable_after_linked_title_gains_translation(directory_markup_replay):
+    report = '<a href="/report">Report</a>'
+    brief = '<p><a href="/brief">Brief</a></p>'
+
+    def body(title):
+        return f"{brief}<article><h3>{title}</h3>{brief}</article>"
+
+    first = directory_markup_replay(body(report), bootstrap=True)
+    updated = directory_markup_replay(body(report + ' <a href="/report">Chinese summary</a>'))
+    rows = updated["extensions"]["directory_entries"]
+    assert len(rows) == 3
+    assert {row["anchor_text"]: row["item_state"] for row in rows} == {
+        "Report": "existing", "Brief": "existing", "Chinese summary": "new",
+    }
+    assert {row["entry_id"] for row in rows if row["item_state"] == "existing"} == {
+        row["entry_id"] for row in first["extensions"]["directory_entries"]
+    }
+    brief_row, = [row for row in rows if row["anchor_text"] == "Brief"]
+    assert len(brief_row["locations"]) == 2
+
+
+@pytest.mark.parametrize("permalink_first", [False, True], ids=["trailing", "leading"])
+@pytest.mark.parametrize("listing_tag", ["ul", "p"], ids=["list", "paragraph"])
+def test_scope_keeps_a_linked_period_with_a_same_page_permalink(
+    directory_markup_replay, permalink_first, listing_tag,
+):
+    period = '<a href="/july">July 2025</a>'
+    link = '<a href="/bulletin">Bulletin</a>'
+    listing = f"<ul><li>{link}</li></ul>" if listing_tag == "ul" else f"<p>{link}</p>"
+    first = directory_markup_replay(f"<h2>{period}</h2>{listing}", bootstrap=True)
+    permalink = '<a href="#july">#</a>'
+    heading = permalink + period if permalink_first else period + permalink
+    updated = directory_markup_replay(f"<h2>{heading}</h2>{listing}")
+    original, = [
+        row for row in first["extensions"]["directory_entries"] if row["anchor_text"] == "Bulletin"
+    ]
+    bulletin, = [
+        row for row in updated["extensions"]["directory_entries"] if row["anchor_text"] == "Bulletin"
+    ]
+    assert bulletin["identity_heading_path"] == original["identity_heading_path"] == [
+        "Reports", "July 2025",
+    ]
+    assert bulletin["entry_id"] == original["entry_id"]
+    assert bulletin["item_state"] == "existing"
+    assert [
+        row["anchor_text"] for row in updated["extensions"]["directory_entries"]
+        if row["item_state"] == "new"
+    ] == ["#"]
+
+
+def test_scope_retains_heading_identity_when_same_target_heading_links_are_reordered(
+    directory_markup_replay, tmp_path,
+):
+    period = '<a href="/july">July 2025</a>'
+    translation = '<a href="/july">Chinese summary</a>'
+    listing = '<ul><li><a href="/bulletin">Bulletin</a></li></ul>'
+
+    def body(title):
+        return f"<section><h2>{title}</h2>{listing}</section>"
+
+    first = directory_markup_replay(body(period), bootstrap=True)
+    added = directory_markup_replay(body(translation + " " + period))
+    reordered = directory_markup_replay(body(period + " " + translation))
+    original_rows = first["extensions"]["directory_entries"]
+    rows = added["extensions"]["directory_entries"]
+    assert len(rows) == 3
+    assert {row["anchor_text"]: row["item_state"] for row in rows} == {
+        "July 2025": "existing", "Bulletin": "existing", "Chinese summary": "new",
+    }
+    assert {row["entry_id"] for row in rows if row["item_state"] == "existing"} == {
+        row["entry_id"] for row in original_rows
+    }
+    assert {row["entry_id"] for row in reordered["extensions"]["directory_entries"]} == {
+        row["entry_id"] for row in rows
+    }
+    assert all(row["item_state"] == "existing" for row in reordered["extensions"]["directory_entries"])
+    bulletin, = [row for row in rows if row["anchor_text"] == "Bulletin"]
+    assert bulletin["locations"] == [
+        {"heading_path": ["Reports", "June", "Chinese summary July 2025"], "occurrences": 1}
+    ]
+    historical = staged_workflow.export_manifest(
+        scope_path=tmp_path / "scope.yaml", run_id=bulletin["run_id"],
+        manifest_json_path=tmp_path / "historical.json",
+        yaml_path=tmp_path / "historical.yaml",
+        report_path=tmp_path / "historical.md",
+    ).manifest_json
+    assert historical["extensions"]["directory_entries"] == rows
+
+
+@pytest.mark.parametrize("ambiguous_first", [False, True])
+def test_scope_reports_an_explicit_period_replacement_at_the_same_heading_target(
+    directory_markup_replay, ambiguous_first,
+):
+    july = '<a href="/period">July 2025</a>'
+    august = '<a href="/period">August 2025</a>'
+    listing = '<ul><li><a href="/bulletin">Bulletin</a></li></ul>'
+
+    def body(title):
+        return f"<section><h2>{title}</h2>{listing}</section>"
+
+    first = directory_markup_replay(body(july), bootstrap=True)
+    original, = [
+        row for row in first["extensions"]["directory_entries"] if row["anchor_text"] == "Bulletin"
+    ]
+    if ambiguous_first:
+        directory_markup_replay(body('<a href="/period">Chinese summary</a> ' + july))
+    replacement = directory_markup_replay(body(august))
+    periods = {
+        row["identity_heading_path"][-1]: row
+        for row in replacement["extensions"]["directory_entries"]
+        if row["anchor_text"] == "Bulletin"
+    }
+    assert {label: row["item_state"] for label, row in periods.items()} == {
+        "July 2025": "missing", "August 2025": "new",
+    }
+    assert periods["July 2025"]["entry_id"] == original["entry_id"]
+    assert periods["August 2025"]["entry_id"] != original["entry_id"]
+
+
+def test_scope_retains_soa_period_when_a_supplement_uses_a_separate_line(directory_markup_replay):
+    path = Path(__file__).parent / "fixtures" / "directory_entries_soa_periods.html"
+    source = BeautifulSoup(path.read_text(encoding="utf-8"), "lxml")
+    june, july = source.find_all("li")
+    generic = f"<li>{june.a}</li>"
+    first = directory_markup_replay(f"<ul>{generic}{june}{july}</ul>", bootstrap=True)
+    supplement = source.new_tag("a", href="/supplement")
+    supplement.string = "Supplement"
+    july.a.insert_after(source.new_tag("br"), supplement)
+    added = directory_markup_replay(f"<ul>{generic}{june}{july}</ul>")
+    repeated = directory_markup_replay(f"<ul>{generic}{june}{july}</ul>")
+    rows = added["extensions"]["directory_entries"]
+    assert {
+        (row["anchor_text"], row.get("context_text")): row["item_state"] for row in rows
+    } == {
+        ("Actuarial Intelligence Bulletin", None): "existing",
+        ("Actuarial Intelligence Bulletin", "June 2025"): "existing",
+        ("Actuarial Intelligence Bulletin", "July 2025"): "existing",
+        ("Supplement", "July 2025"): "new",
+    }
+    assert {row["entry_id"] for row in rows if row["item_state"] == "existing"} == {
+        row["entry_id"] for row in first["extensions"]["directory_entries"]
+    }
+    assert all(row["item_state"] == "existing" for row in repeated["extensions"]["directory_entries"])
+
+
+def test_scope_retains_soa_period_for_an_inline_supplement_and_link_reorder(directory_markup_replay):
+    path = Path(__file__).parent / "fixtures" / "directory_entries_soa_periods.html"
+    source = BeautifulSoup(path.read_text(encoding="utf-8"), "lxml")
+    june, july = source.find_all("li")
+    bulletin = july.a
+    generic = f"<li>{june.a}</li>"
+    first = directory_markup_replay(f"<ul>{generic}{june}{july}</ul>", bootstrap=True)
+    supplement = source.new_tag("a", href="/supplement")
+    supplement.string = "Supplement"
+    bulletin.insert_after(supplement)
+    added = directory_markup_replay(f"<ul>{generic}{june}{july}</ul>")
+    supplement.insert_after(bulletin.extract())
+    reordered = directory_markup_replay(f"<ul>{generic}{june}{july}</ul>")
+
+    rows = added["extensions"]["directory_entries"]
+    assert {
+        (row["anchor_text"], row.get("context_text")): row["item_state"] for row in rows
+    } == {
+        ("Actuarial Intelligence Bulletin", None): "existing",
+        ("Actuarial Intelligence Bulletin", "June 2025"): "existing",
+        ("Actuarial Intelligence Bulletin", "July 2025"): "existing",
+        ("Supplement", "July 2025"): "new",
+    }
+    assert {row["entry_id"] for row in rows if row["item_state"] == "existing"} == {
+        row["entry_id"] for row in first["extensions"]["directory_entries"]
+    }
+    assert {row["entry_id"] for row in reordered["extensions"]["directory_entries"]} == {
+        row["entry_id"] for row in rows
+    }
+    assert all(row["item_state"] == "existing" for row in reordered["extensions"]["directory_entries"])
+
+
+def test_scope_keeps_a_linked_year_in_the_full_section_period(directory_markup_replay):
+    def section(year):
+        return (
+            f'<section><h2>July <a href="/archive/{year}">{year}</a></h2>'
+            '<ul><li><a href="/bulletin">Bulletin</a></li></ul></section>'
+        )
+
+    first = directory_markup_replay(section(2024), bootstrap=True)
+    added = directory_markup_replay(section(2024) + section(2025))
+    reordered = directory_markup_replay(section(2025) + section(2024))
+
+    def bulletins(manifest):
+        return {
+            row["identity_heading_path"][-1]: row
+            for row in manifest["extensions"]["directory_entries"]
+            if row["anchor_text"] == "Bulletin"
+        }
+
+    rows = bulletins(added)
+    assert {period: row["item_state"] for period, row in rows.items()} == {
+        "July 2024": "existing", "July 2025": "new",
+    }
+    assert rows["July 2024"]["entry_id"] == bulletins(first)["July 2024"]["entry_id"]
+    assert {label: row["entry_id"] for label, row in bulletins(reordered).items()} == {
+        label: row["entry_id"] for label, row in rows.items()
+    }
+    assert all(row["item_state"] == "existing" for row in bulletins(reordered).values())
+
+
+def test_scope_heading_link_wrapping_preserves_the_visible_period(directory_markup_replay):
+    def section(title):
+        return (
+            f"<section><h2>{title}</h2>"
+            '<ul><li><a href="/bulletin">Bulletin</a></li></ul></section>'
+        )
+
+    baseline = directory_markup_replay(section("July 2025"), bootstrap=True)
+    wrapped = directory_markup_replay(
+        section('<a href="#july">#</a> July <a href="/archive/2025">2025</a>')
+    )
+    first, = baseline["extensions"]["directory_entries"]
+    current, = [
+        row for row in wrapped["extensions"]["directory_entries"] if row["anchor_text"] == "Bulletin"
+    ]
+    assert current["identity_heading_path"] == first["identity_heading_path"]
+    assert current["entry_id"] == first["entry_id"]
+    assert current["item_state"] == "existing"
+
+    multiple = directory_markup_replay(
+        section('July <a href="/archive/2025">Summary</a> <a href="/archive/2025">2025</a>')
+    )
+    retained, = [
+        row for row in multiple["extensions"]["directory_entries"] if row["anchor_text"] == "Bulletin"
+    ]
+    assert retained["identity_heading_path"] == first["identity_heading_path"]
+    assert retained["entry_id"] == first["entry_id"]
+    assert retained["item_state"] == "existing"
+
+
+@pytest.mark.parametrize("compatible", [True, False])
+def test_scope_checks_ambiguous_period_choices_in_their_heading_positions(
+    directory_markup_replay, compatible,
+):
+    def period(label):
+        return f'<a href="/period">{label}</a>'
+
+    def section(title, *, research):
+        child = "<h3>Research</h3>" if research else ""
+        return (
+            f"<section><h2>{title}</h2>{child}"
+            '<ul><li><a href="/bulletin">Bulletin</a></li></ul></section>'
+        )
+
+    def bulletins(manifest):
+        return [
+            row for row in manifest["extensions"]["directory_entries"]
+            if row["anchor_text"] == "Bulletin"
+        ]
+
+    first = directory_markup_replay(
+        section(period("June"), research=compatible)
+        + section(period("July"), research=compatible),
+        bootstrap=True,
+    )
+    labels = ("June", "July") if compatible else ("August", "September")
+    current = directory_markup_replay(
+        section(" ".join(map(period, labels)), research=compatible)
+    )
+    rows = bulletins(current)
+    if compatible:
+        row, = rows
+        assert row["item_state"] == "existing"
+        assert row["identity_heading_path"] == ["Reports", "June", "Research"]
+        assert row["locations"] == [{
+            "heading_path": ["Reports", "June", "June July", "Research"], "occurrences": 1,
+        }]
+        reordered = directory_markup_replay(
+            section(" ".join(map(period, reversed(labels))), research=True)
+        )
+        reobserved, = bulletins(reordered)
+        assert reobserved["entry_id"] == row["entry_id"]
+        assert reobserved["item_state"] == "existing"
+    else:
+        assert sorted(row["item_state"] for row in rows) == ["missing", "missing", "new"]
+        assert {row["entry_id"] for row in rows if row["item_state"] == "missing"} == {
+            row["entry_id"] for row in bulletins(first)
+        }
+
+
+def test_scope_reuses_a_prior_duplicate_occurrence_after_translation(directory_markup_replay, tmp_path):
+    period = '<a href="/july">July 2025</a>'
+    translation = '<a href="/july">Chinese summary</a>'
+    listing = '<ul><li><a href="/bulletin">Bulletin</a></li></ul>'
+
+    def section(title):
+        return f"<section><h2>{title}</h2>{listing}</section>"
+
+    baseline = section(period) * 2
+    update = section(period) + section(f"{period} {translation}")
+    first = directory_markup_replay(baseline, bootstrap=True)
+    current = directory_markup_replay(update)
+    rows = current["extensions"]["directory_entries"]
+    assert len(rows) == 3
+    assert {row["anchor_text"]: row["item_state"] for row in rows} == {
+        "Bulletin": "existing", "July 2025": "existing", "Chinese summary": "new",
+    }
+    original_ids = {
+        row["anchor_text"]: row["entry_id"]
+        for row in first["extensions"]["directory_entries"]
+    }
+    for row in rows:
+        if row["anchor_text"] == "Chinese summary":
+            continue
+        assert row["entry_id"] == original_ids[row["anchor_text"]]
+        assert row["locations"] == [
+            {"heading_path": ["Reports", "June", "July 2025"], "occurrences": 1},
+            {"heading_path": ["Reports", "June", "July 2025 Chinese summary"], "occurrences": 1},
+        ]
+
+    replayed = directory_markup_replay(update)
+    reordered = directory_markup_replay(section(f"{translation} {period}") + section(period))
+    for result in (replayed, reordered):
+        observed = result["extensions"]["directory_entries"]
+        assert {row["entry_id"] for row in observed} == {row["entry_id"] for row in rows}
+        assert all(row["item_state"] == "existing" for row in observed)
+    historical = staged_workflow.export_manifest(
+        scope_path=tmp_path / "scope.yaml", run_id=rows[0]["run_id"],
+        manifest_json_path=tmp_path / "historical.json",
+        yaml_path=tmp_path / "historical.yaml",
+        report_path=tmp_path / "historical.md",
+    ).manifest_json
+    assert historical["extensions"]["directory_entries"] == rows
+
+
+def _linked_period_section(*labels):
+    title = " ".join(f'<a href="/period">{label}</a>' for label in labels)
+    return (
+        f"<section><h2>{title}</h2><h3>Research</h3>"
+        '<ul><li><a href="/bulletin">Bulletin</a></li></ul></section>'
+    )
+
+
+def _bulletin_directory_rows(manifest):
+    return [
+        row for row in manifest["extensions"]["directory_entries"]
+        if row["anchor_text"] == "Bulletin"
+    ]
+
+
+def test_scope_detects_a_disjoint_ambiguous_period_replacement(directory_markup_replay):
+    july = _linked_period_section("July 2025", "Juillet 2025")
+    august = _linked_period_section("August 2025", "Aout 2025")
+    first, = _bulletin_directory_rows(directory_markup_replay(july, bootstrap=True))
+    rows = _bulletin_directory_rows(directory_markup_replay(august))
+    assert len(rows) == 2
+    by_state = {row["item_state"]: row for row in rows}
+    assert set(by_state) == {"missing", "new"}
+    assert by_state["missing"]["entry_id"] == first["entry_id"]
+    assert by_state["new"]["entry_id"] != first["entry_id"]
+    assert by_state["new"]["locations"][0]["heading_path"][-2] == "August 2025 Aout 2025"
+
+    # A shared candidate makes the later observation compatible without deciding
+    # which of the possible titles provides its identity.
+    overlap = _linked_period_section("August 2025", "Agosto 2025")
+    reobserved, = _bulletin_directory_rows(directory_markup_replay(overlap))
+    assert reobserved["item_state"] == "existing"
+    assert reobserved["locations"][0]["heading_path"][-2] == "August 2025 Agosto 2025"
+
+
+def test_scope_keeps_disjoint_unresolved_periods_separate(directory_markup_replay, tmp_path):
+    june = _linked_period_section("June 2025", "Juin 2025")
+    july = _linked_period_section("July 2025", "Juillet 2025")
+    first = directory_markup_replay(june + july, bootstrap=True)
+    baseline_rows = _bulletin_directory_rows(first)
+    assert len(baseline_rows) == 2
+    assert all(row["item_state"] == "existing" for row in baseline_rows)
+    by_title = {row["heading_path"][-2]: row for row in baseline_rows}
+    june_id = by_title["June 2025 Juin 2025"]["entry_id"]
+    july_id = by_title["July 2025 Juillet 2025"]["entry_id"]
+    assert june_id != july_id
+    assert all(row["locations"][0]["occurrences"] == 1 for row in baseline_rows)
+
+    reordered = directory_markup_replay(
+        _linked_period_section("Juillet 2025", "July 2025")
+        + _linked_period_section("Juin  2025", "June 2025")
+    )
+    reordered_rows = _bulletin_directory_rows(reordered)
+    assert {row["entry_id"]: row["item_state"] for row in reordered_rows} == {
+        june_id: "existing", july_id: "existing",
+    }
+
+    removed = directory_markup_replay(june)
+    assert {row["entry_id"]: row["item_state"] for row in _bulletin_directory_rows(removed)} == {
+        june_id: "existing", july_id: "missing",
+    }
+    historical = staged_workflow.export_manifest(
+        scope_path=tmp_path / "scope.yaml", run_id=baseline_rows[0]["run_id"],
+        manifest_json_path=tmp_path / "historical.json",
+        yaml_path=tmp_path / "historical.yaml",
+        report_path=tmp_path / "historical.md",
+    ).manifest_json
+    assert historical["extensions"]["directory_entries"] == first["extensions"]["directory_entries"]
+
+
+def test_scope_legacy_ambiguity_still_starts_a_fresh_baseline(directory_markup_replay, tmp_path):
+    prefix = "https://example.com/report?year=2025"
+    report = f'<a href="{prefix}&amp;edition=june">Report</a>'
+    directory_markup_replay(report, bootstrap=True)
+    ambiguous = directory_markup_replay(
+        f'<a href="{prefix}&#38;edition=june">Report</a>'
+        f'<a href="{prefix}#38%3Bedition=june">Other report</a>'
+    )
+    _use_legacy_directory_snapshot(tmp_path, ambiguous)
+    update = directory_markup_replay(report + f'<a href="{prefix}&amp;edition=june">Chinese summary</a>')
+    rows = update["extensions"]["directory_entries"]
+    assert {row["anchor_text"] for row in rows} == {"Report", "Chinese summary"}
+    assert all(row["item_state"] == "existing" and row["prior_snapshot_id"] is None for row in rows)
+
+
+def test_scope_tracks_period_changes_alongside_a_continuing_generic_entry(directory_markup_replay):
+    path = Path(__file__).parent / "fixtures" / "directory_entries_soa_periods.html"
+    page = BeautifulSoup(path.read_text(encoding="utf-8"), "lxml")
+    june, july = page.find_all("li")
+    generic = f"<li>{june.a}</li>"
+    baseline = f"<ul>{generic}{june}</ul>"
+    first = directory_markup_replay(baseline, bootstrap=True)
+    added = directory_markup_replay(f"<ul>{generic}{june}{july}</ul>")
+    july.b.string = "July\n 2025"
+    reordered = directory_markup_replay(f"<ul>{july}{generic}{june}</ul>")
+    removed = directory_markup_replay(baseline)
+
+    def states(manifest):
+        return {
+            row.get("context_text"): row["item_state"]
+            for row in manifest["extensions"]["directory_entries"]
+        }
+
+    assert [states(run) for run in (first, added, reordered, removed)] == [
+        {None: "existing", "June 2025": "existing"},
+        {None: "existing", "June 2025": "existing", "July 2025": "new"},
+        {None: "existing", "June 2025": "existing", "July 2025": "existing"},
+        {None: "existing", "June 2025": "existing", "July 2025": "missing"},
+    ]
+    assert {row["entry_id"] for row in added["extensions"]["directory_entries"]} == {
+        row["entry_id"] for row in reordered["extensions"]["directory_entries"]
+    }
+    assert all(
+        [row["item_id"] for row in run["discovered_items"]]
+        == [first["discovered_items"][0]["item_id"]]
+        for run in (first, added, reordered, removed)
+    )
+
+
+def test_scope_ignores_inline_invisible_translation_until_revealed(directory_markup_replay):
+    report = '<a href="/report">Report</a>'
+    hidden = '<a href="/report" style="visibility:hidden">Chinese summary</a>'
+    revealed = hidden.replace("visibility:hidden", "visibility:visible")
+    baseline = directory_markup_replay(report, bootstrap=True)
+    obscured = directory_markup_replay(report + hidden)
+    update = directory_markup_replay(report + revealed)
+
+    assert {
+        (row["anchor_text"], row["item_state"])
+        for row in obscured["extensions"]["directory_entries"]
+    } == {("Report", "existing")}
+    assert {
+        (row["anchor_text"], row["item_state"])
+        for row in update["extensions"]["directory_entries"]
+    } == {("Report", "existing"), ("Chinese summary", "new")}
+    assert {
+        (row["item_id"], row["item_state"]) for row in baseline["discovered_items"]
+    } == {(row["item_id"], row["item_state"]) for row in obscured["discovered_items"]} == {
+        (row["item_id"], row["item_state"]) for row in update["discovered_items"]
+    }
 
 
 def _late_rejection_plan(kind: str) -> MonitorScopePlan:

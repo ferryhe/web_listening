@@ -891,6 +891,7 @@ def bootstrap_monitor_scope(scope_id: int, body: BootstrapScopeRequest):
 
 @router.post("/monitor-scopes/{scope_id}/run", response_model=Job, status_code=201)
 def run_monitor_scope(scope_id: int, body: RunScopeRequest):
+    from web_listening.blocks.scope_lookup import HistoricalScopeMismatchError
     from web_listening.blocks.staged_workflow import ArchiveRunDeliveryError
     from web_listening.blocks.staged_workflow import run_scope as staged_run_scope
 
@@ -958,6 +959,8 @@ def run_monitor_scope(scope_id: int, body: RunScopeRequest):
         )
     except HTTPException:
         raise
+    except HistoricalScopeMismatchError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         if isinstance(exc, ArchiveRunDeliveryError):
             prepared = None

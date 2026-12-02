@@ -1787,6 +1787,7 @@ def run_scope(
 ):
     """Run an initialized monitor scope incrementally."""
     from web_listening.blocks.job_orchestration import persist_job_result
+    from web_listening.blocks.scope_lookup import HistoricalScopeMismatchError
     from web_listening.blocks.staged_workflow import (
         ArchiveRunDeliveryError,
         InitialAcquisitionRejected,
@@ -1810,6 +1811,8 @@ def run_scope(
             max_files=max_files,
             site_skill_root=site_skill_root,
         )
+    except HistoricalScopeMismatchError as exc:
+        _reject_historical_scope(exc, job_type="scope.run", json_output=json_output)
     except InitialAcquisitionRejected as exc:
         acquisition_result = acquisition_batch_result_from_initial_rejection(
             site_key=exc.plan.site_key,
@@ -1869,6 +1872,8 @@ def run_scope(
             acquisition_result=acquisition_result,
             acquisition_result_v2=aggregate_batch_result_v2(acquisition_result),
         )
+    except HistoricalScopeMismatchError as exc:
+        _reject_historical_scope(exc, job_type="scope.run", json_output=json_output)
     except Exception as exc:
         if isinstance(exc, ArchiveRunDeliveryError):
             failure = exc

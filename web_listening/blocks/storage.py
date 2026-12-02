@@ -3172,6 +3172,15 @@ class Storage:
         ).fetchone()
         return row is not None
 
+    def has_historical_baselines(self) -> bool:
+        # Read-only callers can encounter databases from before archive import existed.
+        table = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'historical_baseline_imports'"
+        ).fetchone()
+        return table is not None and self.conn.execute(
+            "SELECT 1 FROM historical_baseline_imports LIMIT 1"
+        ).fetchone() is not None
+
     def get_historical_baseline(self, scope_id: int) -> dict | None:
         row = self.conn.execute(
             "SELECT receipt_json FROM historical_baseline_imports WHERE scope_id = ?",

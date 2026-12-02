@@ -47,7 +47,12 @@ from web_listening.blocks.monitor_scope_planner import (
 from web_listening.blocks.monitor_scope_planner import (
     render_yaml_text as render_scope_yaml,
 )
-from web_listening.blocks.scope_lookup import find_scope_for_plan, historical_baseline_for_plan
+from web_listening.blocks.scope_lookup import (
+    HistoricalScopeMismatchError,
+    ScopeNotFoundError,
+    find_scope_for_plan,
+    historical_baseline_for_plan,
+)
 from web_listening.blocks.section_discovery import (
     CatalogSectionInventory,
     SectionDiscoverer,
@@ -726,6 +731,38 @@ def _check_resolved_scope_id(expected_scope_id: int | None, resolved_scope_id: i
         )
 
 
+def _validate_run_scope_before_admission(
+    plan: MonitorScopePlan, expected_scope_id: int | None,
+) -> None:
+    require_resolved_id = expected_scope_id is not None and plan.scope_id is None
+    if not require_resolved_id and not Path(settings.db_path).is_file():
+        return
+    try:
+        with closing(Storage(settings.db_path, read_only=True)) as storage:
+            archives_present = storage.has_historical_baselines()
+            if plan.scope_id is not None:
+                if archives_present and (scope := storage.get_crawl_scope(plan.scope_id)) is not None:
+                    historical_baseline_for_plan(storage, plan, scope)
+                return
+            if not (require_resolved_id or archives_present):
+                return
+            try:
+                _, scope = find_scope_for_plan(storage, plan)
+            except ScopeNotFoundError as exc:
+                if archives_present:
+                    raise HistoricalScopeMismatchError(
+                        "No stored scope matches this plan. Use the approved scope from the archive import "
+                        "to continue that monitor. For a new scope, initialize it with bootstrap-scope "
+                        "or import-historical-baseline."
+                    ) from exc
+                raise
+            _check_resolved_scope_id(expected_scope_id, scope.id)
+            if archives_present:
+                historical_baseline_for_plan(storage, plan, scope)
+    except sqlite3.Error as exc:
+        raise ValueError("Use a tracking database with the requested initialized scope.") from exc
+
+
 def prepare_scope_execution(
     *,
     operation: str,
@@ -749,13 +786,8 @@ def prepare_scope_execution(
         raise ValueError(
             f"scope_path authority is for scope_id={plan.scope_id}, not {expected_scope_id}"
         )
-    if operation == "run" and expected_scope_id is not None and plan.scope_id is None:
-        try:
-            with closing(Storage(settings.db_path, read_only=True)) as storage:
-                _, stored_scope = find_scope_for_plan(storage, plan)
-        except sqlite3.Error as exc:
-            raise ValueError("Use a tracking database with the requested initialized scope.") from exc
-        _check_resolved_scope_id(expected_scope_id, stored_scope.id)
+    if operation == "run":
+        _validate_run_scope_before_admission(plan, expected_scope_id)
     fallback_depth = (
         PRODUCTION_TREE_LIMITS.max_depth if operation == "bootstrap" else None
     )

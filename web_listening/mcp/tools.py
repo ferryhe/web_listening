@@ -347,6 +347,7 @@ def web_listening_run_scope(
 ) -> dict[str, Any]:
     """Run an initialized monitor scope incrementally and return its job envelope."""
 
+    from web_listening.blocks.scope_lookup import HistoricalScopeMismatchError
     from web_listening.blocks.staged_workflow import ArchiveRunDeliveryError
 
     prepared = None
@@ -386,6 +387,10 @@ def web_listening_run_scope(
             finished_at=datetime.now(timezone.utc),
         )
         return _tool_result_from_job(job, tool="web_listening_run_scope")
+    except HistoricalScopeMismatchError as exc:
+        return _error_result(
+            "web_listening_run_scope", code="scope.stored_mismatch", message=str(exc),
+        )
     except AccessRejectedError as exc:
         return access_rejection_payload(exc)
     except GOVERNED_READ_RUNTIME_ERRORS as exc:

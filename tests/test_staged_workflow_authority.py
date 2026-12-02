@@ -440,7 +440,20 @@ def test_staged_bootstrap_target_conversion_failure_precedes_gateway_constructio
         )
 
 
-def test_governed_run_authority_failure_happens_before_storage(monkeypatch):
+def _guard_against_writable_storage(monkeypatch, tmp_path):
+    db = tmp_path / "initialized.db"
+    original_storage = staged_workflow.Storage
+    original_storage(db).close()
+    monkeypatch.setattr(staged_workflow.settings, "db_path", db)
+
+    def open_read_only(db_path, *, read_only=False):
+        assert read_only, "writable storage constructed"
+        return original_storage(db_path, read_only=True)
+
+    monkeypatch.setattr(staged_workflow, "Storage", open_read_only)
+
+
+def test_governed_run_authority_failure_happens_before_writable_storage(monkeypatch, tmp_path):
     plan = MonitorScopePlan(
         "scope",
         "demo",
@@ -470,33 +483,21 @@ def test_governed_run_authority_failure_happens_before_storage(monkeypatch):
         "_compile_acquisition_gateway",
         lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("authority rejected")),
     )
-    monkeypatch.setattr(
-        staged_workflow,
-        "Storage",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            AssertionError("storage constructed")
-        ),
-    )
+    _guard_against_writable_storage(monkeypatch, tmp_path)
 
     with pytest.raises(ValueError, match="authority rejected"):
         staged_workflow.run_scope(scope_path="dummy")
 
 
 @pytest.mark.parametrize("operation", ["bootstrap", "run"])
-def test_formal_scope_execution_requires_governed_authority_before_storage(
+def test_formal_scope_execution_requires_governed_authority_before_writable_storage(
     monkeypatch,
     tmp_path,
     operation,
 ):
     plan = _monitor_plan()
     monkeypatch.setattr(staged_workflow, "load_monitor_scope_plan", lambda _: plan)
-    monkeypatch.setattr(
-        staged_workflow,
-        "Storage",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            AssertionError("storage constructed")
-        ),
-    )
+    _guard_against_writable_storage(monkeypatch, tmp_path)
     monkeypatch.setattr(
         staged_workflow,
         "run_bootstrap",

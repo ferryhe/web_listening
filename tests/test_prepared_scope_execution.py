@@ -5031,12 +5031,23 @@ def test_historical_committed_run_delivery_failure_can_recover_original_b(
         assert not transport.requests
     scope_id = baseline["scope_id"]
     if failure_mode == "storage_cleanup":
+        open_storage = Storage.__init__
         close_storage = Storage.close
+        read_only_connections = set()
+
+        def track_read_only_storage(storage, db_path, *, read_only=False):
+            open_storage(storage, db_path, read_only=read_only)
+            if read_only:
+                read_only_connections.add(storage.conn)
 
         def close_then_fail(storage):
+            is_read_only = storage.conn in read_only_connections
+            read_only_connections.discard(storage.conn)
             close_storage(storage)
-            fail_if_enabled()
+            if not is_read_only:
+                fail_if_enabled()
 
+        monkeypatch.setattr(Storage, "__init__", track_read_only_storage)
         monkeypatch.setattr(Storage, "close", close_then_fail)
     if failure_mode == "commit_cleanup":
         release_paths = Storage._release_execution_created_paths
@@ -5186,8 +5197,9 @@ def test_historical_outside_scope_pagination_blocks_absence_without_following_it
     assert _export_historical_cli(scope_path, partial_id, tmp_path)["discovered_items"] == partial["discovered_items"]
 
 
-@pytest.mark.parametrize("archive_backed", [True, False])
-def test_historical_api_unbound_run_resolves_expected_scope_before_admission(tmp_path: Path, monkeypatch, archive_backed):
+@pytest.mark.parametrize("archive_state", ["target", "old-schema", "another-scope"])
+def test_historical_api_unbound_run_resolves_expected_scope_before_admission(tmp_path: Path, monkeypatch, archive_state):
+    archive_backed = archive_state == "target"
     samples = Path(__file__).parent / "fixtures" / "historical_baseline"
     scope_path = tmp_path / "approved scope.yaml"
     scope_path.write_bytes((samples / "scope.yaml").read_bytes())
@@ -5236,6 +5248,16 @@ def test_historical_api_unbound_run_resolves_expected_scope_before_admission(tmp
             "id": None, "seed_url": "https://example.com/unrelated/",
             "allowed_page_prefixes": ["/unrelated"], "baseline_run_id": None, "is_initialized": False,
         }))
+        if archive_state == "old-schema":
+            storage.conn.executescript(
+                "DROP TABLE historical_baseline_pages; DROP TABLE historical_baseline_imports;"
+            )
+    if archive_state == "another-scope":
+        other_archive = _historical_cli(
+            samples / "soa-scope.yaml", "import-historical-baseline",
+            "--archive-path", str(samples / "soa-archive-a.json"),
+        )["baseline"]
+        assert other_archive["scope_id"] != scope_id
     compiled.clear()
     transport.requests.clear()
     transport.responses[seed] = (200, (samples / "b.html").read_bytes(), headers)
@@ -5256,5 +5278,87 @@ def test_historical_api_unbound_run_resolves_expected_scope_before_admission(tmp
     assert added["url"] == "https://example.com/reports/ai-governance"
     if archive_backed:
         assert added["metadata"]["prior_snapshot"]["run_id"] == baseline["run_id"]
+        transport.requests.clear()
+        narrowed = client.post(
+            f"/api/v1/monitor-scopes/{scope_id}/run", json={**body, "max_pages": 1},
+        )
+        assert narrowed.status_code == 201, narrowed.text
+        assert seed in transport.requests and f"{seed}?page=2" not in transport.requests
     with closing(Storage(db)) as storage:
         assert storage.get_crawl_scope(unrelated.id) == unrelated
+
+
+@pytest.mark.parametrize("mutation", ["semantic", "range", "seed"])
+@pytest.mark.parametrize("surface", ["cli", "mcp", "api-bound", "api-unbound"])
+def test_historical_semantic_mismatch_precedes_admission(tmp_path: Path, monkeypatch, surface, mutation):
+    from web_listening.mcp.tools import web_listening_run_scope
+
+    samples = Path(__file__).parent / "fixtures" / "historical_baseline"
+    scope_path = samples / "scope.yaml"
+    plan = staged_workflow.load_monitor_scope_plan(scope_path)
+    seed = plan.seed_url
+    db = tmp_path / "state.db"
+    profile = tmp_path / "profile.yaml"
+    profile.write_text("profile_id: sealed-profile\n", encoding="utf-8")
+    report_path = tmp_path / "run.md"
+    transport = _Transport({
+        "https://example.com/robots.txt": (404, b"", {}),
+        seed: (200, (samples / "b.html").read_bytes(), {"content-type": "text/html"}),
+    })
+    compiled = []
+
+    def compile_gateway(*args, **kwargs):
+        compiled.append(True)
+        return _governed_gateway(transport)
+
+    monkeypatch.setattr(staged_workflow.settings, "db_path", db)
+    monkeypatch.setattr(staged_workflow.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(staged_workflow, "_compile_acquisition_gateway", compile_gateway)
+    baseline = _historical_cli(
+        scope_path, "import-historical-baseline", "--archive-path", str(samples / "archive-a.json"),
+    )["baseline"]
+    scope_id = baseline["scope_id"]
+    before = db.read_bytes()
+    if mutation == "range":
+        mismatched = replace(plan, allowed_page_prefixes=["/research/topics/"], scope_fingerprint="")
+    elif mutation == "seed":
+        another_seed = "https://example.com/research/topics/another-report-list/"
+        mismatched = replace(plan, seed_url=another_seed, allowed_page_prefixes=["/research/topics/"])
+        transport.responses[another_seed] = transport.responses[seed]
+    elif surface == "api-unbound":
+        mismatched = replace(plan, max_pages=1)
+    else:
+        mismatched = replace(plan, site_key="unrelated-site")
+    if surface == "api-bound":
+        mismatched = replace(mismatched, scope_id=scope_id)
+    wrong_scope = tmp_path / "mismatched-scope.yaml"
+    wrong_scope.write_text(render_yaml_text(mismatched), encoding="utf-8")
+
+    if surface == "cli":
+        response = _historical_cli(
+            wrong_scope, "run-scope", "--acquisition-profile-path", str(profile),
+            "--report-path", str(report_path), code=1,
+        )
+        assert response["error"]["code"] == "scope.stored_mismatch"
+        message = response["error"]["message"]
+    elif surface == "mcp":
+        response = web_listening_run_scope(
+            str(wrong_scope), acquisition_profile_path=str(profile), report_path=str(report_path),
+        )
+        assert response["error"]["code"] == "scope.stored_mismatch"
+        message = response["error"]["message"]
+    else:
+        response = TestClient(create_app()).post(
+            f"/api/v1/monitor-scopes/{scope_id}/run",
+            json={
+                "scope_path": str(wrong_scope), "acquisition_profile_path": str(profile),
+                "report_path": str(report_path),
+            },
+        )
+        assert response.status_code == 422, response.text
+        message = response.json()["detail"]
+    assert "Use the approved scope from the archive import" in message
+    if mutation != "semantic" and surface != "api-bound":
+        assert "bootstrap-scope" in message and "import-historical-baseline" in message
+    assert not compiled and not transport.requests and not report_path.exists()
+    assert db.read_bytes() == before

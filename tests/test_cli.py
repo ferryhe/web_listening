@@ -26,6 +26,7 @@ from web_listening.blocks.monitor_scope_planner import (
 )
 from web_listening.blocks.storage import Storage
 from web_listening.config import settings
+from web_listening.contracts import acquisition_batch_result_v2_from_scope_run
 from web_listening.models import (
     CrawlRun,
     CrawlScope,
@@ -2241,6 +2242,10 @@ def test_scope_cli_prepares_once_and_uses_sealed_artifact_plan(
         return SimpleNamespace(
             plan=sealed_plan,
             report_path=tmp_path / "run.md",
+            acquisition_result_v2=acquisition_batch_result_v2_from_scope_run(
+                CrawlRun(id=11, scope_id=7, status="completed", pages_seen=1),
+                site_key="demo", requested_url="https://example.com/", artifact_id="scope-run-11:report",
+            ),
             result=SimpleNamespace(
                 site_key="demo",
                 seed_url="https://example.com/",
@@ -2349,6 +2354,10 @@ notes: []
         return SimpleNamespace(
             plan=SimpleNamespace(scope_id=5),
             report_path=report_path,
+            acquisition_result_v2=acquisition_batch_result_v2_from_scope_run(
+                CrawlRun(id=9, scope_id=5, status="completed", pages_seen=1),
+                site_key="demo", requested_url="https://example.com/", artifact_id="scope-run-9:report",
+            ),
             result=SimpleNamespace(
                 site_key="demo",
                 seed_url="https://example.com/",
@@ -2457,7 +2466,12 @@ def test_run_scope_json_exposes_and_persists_canonical_acquisition_result(
         page_failures=page_failures,
         file_failures=file_failures,
     )
-    artifacts = SimpleNamespace(plan=plan, report_path=report_path, result=run_result)
+    v2 = acquisition_batch_result_v2_from_scope_run(
+        CrawlRun(id=9, scope_id=5, status="completed", pages_seen=pages_seen, files_seen=files_seen),
+        site_key=run_result.site_key, requested_url=run_result.seed_url, artifact_id="scope-run-9:report",
+        page_failures=page_failures, file_failures=file_failures,
+    )
+    artifacts = SimpleNamespace(plan=plan, report_path=report_path, result=run_result, acquisition_result_v2=v2)
     persisted = []
 
     monkeypatch.setattr(
@@ -2495,6 +2509,7 @@ def test_run_scope_json_exposes_and_persists_canonical_acquisition_result(
     acquisition = payload["acquisition_result"]
     assert acquisition == second_payload["acquisition_result"]
     assert acquisition == persisted[0]["acquisition_result"]
+    assert payload["acquisition_result_v2"] == persisted[0]["acquisition_result_v2"] == v2
     assert acquisition["schema_version"] == "acquisition-batch-result.v1"
     assert acquisition["authoritative_status"] == "completed"
     assert acquisition["status"] == expected_status
@@ -2651,10 +2666,10 @@ selected_sections:
     assert result.exit_code == 0
     assert "Saved scope manifest" in result.output
     written_json = list(
-        (tmp_path / "manifests").glob("web_listening_manifest_demo_*.json")
+        (tmp_path / "manifests").glob("web_listening_manifest_demo-run-*.json")
     )
-    written_yaml = list((tmp_path / "plans").glob("document_manifest_demo_*.yaml"))
-    written_md = list((tmp_path / "reports").glob("document_manifest_demo_*.md"))
+    written_yaml = list((tmp_path / "plans").glob("document_manifest_demo-run-*.yaml"))
+    written_md = list((tmp_path / "reports").glob("document_manifest_demo-run-*.md"))
     assert len(written_json) == 1
     assert len(written_yaml) == 1
     assert len(written_md) == 1

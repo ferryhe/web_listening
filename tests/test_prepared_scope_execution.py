@@ -3729,7 +3729,10 @@ def _export_historical_cli(scope_path: Path, run_id: int, tmp_path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def test_historical_soa_projection_replays_verified_report_change(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("unchanged_runs", [0, 2])
+def test_historical_soa_projection_replays_verified_report_change(tmp_path: Path, monkeypatch, unchanged_runs):
+    from web_listening.contracts import AcquisitionBatchResultV2
+
     samples = Path(__file__).parent / "fixtures" / "historical_baseline"
     scope_path = samples / "soa-scope.yaml"
     archive_path = samples / "soa-archive-a.json"
@@ -3739,7 +3742,7 @@ def test_historical_soa_projection_replays_verified_report_change(tmp_path: Path
     robot_url = "https://www.soa.org/robots.txt"
     transport = _Transport({
         robot_url: (404, b"", {}),
-        seed: (200, (samples / "soa-b.html").read_bytes(), {"content-type": "text/html"}),
+        seed: (200, (samples / "soa-a.html").read_bytes(), {"content-type": "text/html"}),
     })
     profile_path = tmp_path / "profile.yaml"
     profile_path.write_text("profile_id: sealed-profile\n", encoding="utf-8")
@@ -3762,23 +3765,111 @@ def test_historical_soa_projection_replays_verified_report_change(tmp_path: Path
     assert [(item["url"], item["item_state"]) for item in before["discovered_items"]] == [(shared_url, "existing")]
 
     run_options = ["--acquisition-profile-path", str(profile_path), "--report-path", str(tmp_path / "run.md")]
-    current_id = _historical_cli(scope_path, "run-scope", *run_options)["job"]["run_id"]
+    client = TestClient(create_app())
+    for run_id, expected in enumerate(["unchanged"] * unchanged_runs + ["updated"], start=2):
+        if expected == "updated":
+            transport.responses[seed] = (200, (samples / "soa-b.html").read_bytes(), {"content-type": "text/html"})
+        delivery = _historical_cli(scope_path, "run-scope", *run_options)
+        job = delivery["job"]
+        v1 = delivery["acquisition_result"]
+        v2 = delivery["acquisition_result_v2"]
+        outcome = AcquisitionBatchResultV2.model_validate_json(json.dumps(v2))
+        assert job["run_id"] == run_id
+        assert outcome.run_id == v1["run_id"] == f"scope-run-{run_id}"
+        assert outcome.status == v1["status"] == "succeeded"
+        assert outcome.summary.model_dump() == {"checked": 1, "succeeded": 1, "failed": 0}
+        assert outcome.counts.valid_snapshots == 1
+        site, = outcome.dispositions
+        assert site.disposition == expected
+        assert site.site_key == "soa"
+        assert str(site.requested_url) == seed
+        assert site.artifact_id == f"scope-run-{run_id}:report"
+        finished_at = datetime.fromisoformat(job["finished_at"])
+        assert finished_at >= datetime.fromisoformat(job["started_at"])
+        assert finished_at.utcoffset() == timedelta(0)
+        saved = client.get(f"/api/v1/jobs/{job['job_id']}/payload")
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["acquisition_result_v2"] == v2
+        if expected == "unchanged":
+            manifest = _export_historical_cli(scope_path, run_id, tmp_path)
+            assert [(item["url"], item["item_state"]) for item in manifest["discovered_items"]] == [
+                (shared_url, "existing"),
+            ]
+
+    current_id = job["run_id"]
     after = _export_historical_cli(scope_path, current_id, tmp_path)
+    assert after["run"]["parent_run_id"] == str(current_id)
     new, = [item for item in after["discovered_items"] if item["item_state"] == "new"]
     assert new["url"] == new_url
-    current = new["metadata"]["snapshot"]
-    prior = new["metadata"]["prior_snapshot"]
-    assert current["origin"] == "governed_run"
-    assert current["page_url"] == seed
-    assert current["observed_at"] > prior["observed_at"] == "2026-07-13T02:49:16Z"
-    assert prior["origin"] == "external_archive"
-    assert prior["snapshot_id"] == baseline["pages"][0]["snapshot_id"]
+    if not unchanged_runs:
+        current = new["metadata"]["snapshot"]
+        prior = new["metadata"]["prior_snapshot"]
+        assert current["origin"] == "governed_run"
+        assert current["page_url"] == seed
+        assert current["observed_at"] > prior["observed_at"] == "2026-07-13T02:49:16Z"
+        assert prior["origin"] == "external_archive"
+        assert prior["snapshot_id"] == baseline["pages"][0]["snapshot_id"]
 
     repeat_id = _historical_cli(scope_path, "run-scope", *run_options)["job"]["run_id"]
     repeat = _export_historical_cli(scope_path, repeat_id, tmp_path)
     assert all(item["item_state"] == "existing" for item in repeat["discovered_items"])
     assert _export_historical_cli(scope_path, current_id, tmp_path)["discovered_items"] == after["discovered_items"]
-    assert transport.requests == [robot_url, seed, robot_url, seed]
+    assert transport.requests == [robot_url, seed] * (unchanged_runs + 2)
+
+
+@pytest.mark.parametrize("scenario", ["robots", "quality", "zero_snapshots"])
+def test_run_without_usable_evidence_has_no_v2_success(tmp_path: Path, monkeypatch, scenario):
+    plan = replace(_scope_plan(), allowed_page_prefixes=["/research"], max_depth=1)
+    plan = replace(plan, scope_fingerprint=staged_workflow.scope_identity_fingerprint(plan))
+    scope_path, profile = _write_authority(tmp_path, plan)
+    seed = plan.seed_url
+    robots = f"{seed}robots.txt"
+    headers = {"content-type": "text/html"}
+    transport = _Transport({
+        robots: (404, b"", {}),
+        seed: (200, b'<main><a href="/research">Research</a></main>', headers),
+        f"{seed}research": (200, b"<main>Research directory</main>", headers),
+    })
+    min_words = 0
+
+    def compile_gateway(*args, **kwargs):
+        gateway = _governed_gateway(transport)
+        gateway.plan.quality_gates["min_words"] = min_words
+        return gateway
+
+    monkeypatch.setattr(staged_workflow.settings, "db_path", tmp_path / "state.db")
+    monkeypatch.setattr(staged_workflow, "_compile_acquisition_gateway", compile_gateway)
+    options = ["--acquisition-profile-path", str(profile), "--report-path", str(tmp_path / "run.md")]
+    _historical_cli(scope_path, "bootstrap-scope", *options)
+    assert transport.requests == [robots, seed, f"{seed}research"]
+    transport.requests.clear()
+
+    if scenario == "robots":
+        transport.responses[robots] = (200, b"User-agent: *\nDisallow: /\n", {"content-type": "text/plain"})
+    elif scenario == "quality":
+        min_words = 1000
+    else:
+        transport.responses[seed] = (200, b"<main>Homepage with no research links</main>", headers)
+    delivery = _historical_cli(scope_path, "run-scope", *options, code=0 if scenario == "zero_snapshots" else 1)
+    if scenario == "robots":
+        assert delivery["schema_version"] == "access-rejection-error.v1"
+        assert delivery["reason_code"] == "robots.disallowed"
+        assert "acquisition_result_v2" not in delivery
+        assert transport.requests == [robots]
+        return
+
+    outcome = delivery["acquisition_result_v2"]
+    assert outcome["counts"]["valid_snapshots"] == 0
+    assert outcome["summary"] == {"checked": 1, "succeeded": 0, "failed": 1}
+    site, = outcome["dispositions"]
+    assert site["disposition"] == "failed"
+    assert "artifact_id" not in site
+    if scenario == "quality":
+        assert delivery["job"]["run_id"] is None
+        assert site["reason"] == "capture.failed_quality_gate"
+    else:
+        assert outcome["run_id"] == f"scope-run-{delivery['job']['run_id']}"
+        assert site["reason"] == "scope.no_observations"
 
 
 def test_historical_import_survives_a_stale_formal_run(tmp_path: Path, monkeypatch):
@@ -4277,7 +4368,13 @@ def test_historical_error_document_is_audit_only_until_comparable_page_returns(t
 
     imported = _historical_cli(scope_path, "import-historical-baseline", "--archive-path", str(samples / "archive-a.json"))
     options = ["--acquisition-profile-path", str(profile), "--report-path", str(tmp_path / "run.md")]
-    audit_id = _historical_cli(scope_path, "run-scope", *options)["job"]["run_id"]
+    delivery = _historical_cli(scope_path, "run-scope", *options)
+    audit_id = delivery["job"]["run_id"]
+    outcome = delivery["acquisition_result_v2"]
+    assert outcome["counts"]["valid_snapshots"] == 1
+    assert outcome["counts"]["failed_evidence"] == 1
+    assert outcome["summary"] == {"checked": 1, "succeeded": 0, "failed": 1}
+    assert outcome["dispositions"][0]["reason"] == "scope.non_comparable_observations"
     observed = _export_historical_cli(scope_path, audit_id, tmp_path)
     assert error_link not in transport.requests
     assert all(item["item_state"] == "existing" and item["url"] != error_link for item in observed["discovered_items"])
@@ -5233,10 +5330,16 @@ def test_historical_outside_scope_pagination_blocks_absence_without_following_it
     options = ["--acquisition-profile-path", str(profile), "--report-path", str(report)]
 
     def run():
-        run_id = _historical_cli(scope_path, "run-scope", *options)["job"]["run_id"]
-        return run_id, _export_historical_cli(scope_path, run_id, tmp_path)
+        delivery = _historical_cli(scope_path, "run-scope", *options)
+        return delivery, _export_historical_cli(scope_path, delivery["job"]["run_id"], tmp_path)
 
-    partial_id, partial = run()
+    delivery, partial = run()
+    partial_id = delivery["job"]["run_id"]
+    outcome = delivery["acquisition_result_v2"]
+    assert outcome["status"] == "partial"
+    assert outcome["counts"]["valid_snapshots"] == outcome["counts"]["unresolved"] == 1
+    assert outcome["summary"] == {"checked": 0, "succeeded": 0, "failed": 0}
+    assert outcome["dispositions"][0]["reason"] == "scope.incomplete_coverage"
     assert [(item["url"], item["item_state"]) for item in partial["discovered_items"]] == [(new_url, "new")]
     note = partial["status"]["message"]
     assert partial["status"]["counts"]["warnings"] == 1
@@ -5422,3 +5525,1269 @@ def test_historical_semantic_mismatch_precedes_admission(tmp_path: Path, monkeyp
         assert "bootstrap-scope" in message and "import-historical-baseline" in message
     assert not compiled and not transport.requests and not report_path.exists()
     assert db.read_bytes() == before
+
+@pytest.mark.parametrize("variant", ["table", "base", "tracking"])
+def test_scope_v2_detects_business_link_identity_change(tmp_path, monkeypatch, variant):
+    from hashlib import sha256
+
+    samples = Path(__file__).parent / "fixtures" / "historical_baseline"
+    archive = json.loads((samples / "soa-archive-a.json").read_text())
+    old_url = "https://www.soa.org/resources/research-reports/2025/research-ai-bulletin/"
+    new_url = "https://www.soa.org/resources/research-reports/2026/ai-life-uw-transition/"
+    if variant in {"table", "tracking"}:
+        before = f'<html><body><table><tr><td><a href="{old_url}">Report</a></td></tr></table></body></html>'
+        after = before.replace(old_url, new_url if variant == "table" else old_url + "?utm_source=mail")
+    else:
+        before = '<html><head><base href="https://www.soa.org/resources/research-reports/2025/"></head><body><a href="report/">Report</a></body></html>'
+        after = before.replace('/2025/', '/2026/')
+        old_url = 'https://www.soa.org/resources/research-reports/2025/report/'
+        new_url = 'https://www.soa.org/resources/research-reports/2026/report/'
+    (tmp_path / 'soa-a.html').write_text(before, encoding='utf-8')
+    archive['pages'][0]['sha256'] = sha256(before.encode()).hexdigest()
+    archive_path = tmp_path / 'archive.json'
+    archive_path.write_text(json.dumps(archive), encoding='utf-8')
+    scope = samples / 'soa-scope.yaml'
+    seed = staged_workflow.load_monitor_scope_plan(scope).seed_url
+    transport = _Transport({'https://www.soa.org/robots.txt': (404, b'', {}), seed: (200, after.encode(), {'content-type': 'text/html'})})
+    profile = tmp_path / 'profile.yaml'
+    profile.write_text('profile_id: sealed-profile\n')
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db')
+    monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport, site_url=seed))
+    _historical_cli(scope, 'import-historical-baseline', '--archive-path', str(archive_path))
+    delivery = _historical_cli(scope, 'run-scope', '--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md'))
+    manifest = _export_historical_cli(scope, delivery['job']['run_id'], tmp_path)
+    states = {item['url']: item['item_state'] for item in manifest['discovered_items']}
+    if variant == 'tracking':
+        assert list(states.values()) == ['existing']
+        assert delivery['acquisition_result_v2']['counts']['unchanged'] == 1
+    else:
+        assert states[new_url] == 'new' and states[old_url] == 'missing'
+        assert delivery['acquisition_result_v2']['counts']['updated'] == 1
+
+
+def test_scope_v2_page_limit_leaves_known_directory_unresolved(tmp_path, monkeypatch):
+    from hashlib import sha256
+
+    samples = Path(__file__).parent / 'fixtures' / 'historical_baseline'
+    archive = json.loads((samples / 'archive-a.json').read_text())
+    before = (samples / 'a.html').read_bytes().replace(b' rel="next"', b'')
+    (tmp_path / 'a.html').write_bytes(before)
+    (tmp_path / 'page-2.html').write_bytes((samples / 'page-2.html').read_bytes())
+    archive['pages'][0]['sha256'] = sha256(before).hexdigest()
+    archive_path = tmp_path / 'archive.json'
+    archive_path.write_text(json.dumps(archive), encoding='utf-8')
+    scope = samples / 'scope.yaml'
+    seed = staged_workflow.load_monitor_scope_plan(scope).seed_url
+    transport = _Transport({'https://example.com/robots.txt': (404, b'', {}), seed: (200, before, {'content-type': 'text/html'})})
+    profile = tmp_path / 'profile.yaml'
+    profile.write_text('profile_id: sealed-profile\n')
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db')
+    monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport))
+    _historical_cli(scope, 'import-historical-baseline', '--archive-path', str(archive_path))
+    delivery = _historical_cli(scope, 'run-scope', '--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md'), '--max-pages', '1')
+    assert transport.requests == ['https://example.com/robots.txt', seed]
+    v2 = delivery['acquisition_result_v2']
+    assert v2['counts']['valid_snapshots'] == v2['counts']['unresolved'] == 1
+    assert v2['summary']['checked'] == v2['summary']['succeeded'] == 0
+    assert delivery['acquisition_result']['status'] == 'succeeded'
+@pytest.mark.parametrize('scenario', ['redirect', 'missing_archive_page'])
+def test_scope_v2_requires_approved_page_coverage(tmp_path, monkeypatch, scenario):
+    from hashlib import sha256
+
+    samples = Path(__file__).parent / 'fixtures' / 'historical_baseline'
+    archive = json.loads((samples / 'archive-a.json').read_text())
+    source = (samples / 'a.html').read_bytes().replace(
+        b'<p><a rel="next" href="?page=2">Next page</a></p>',
+        b'<table><tr><td><a href="?page=2">Next page</a></td></tr></table>',
+    )
+    (tmp_path / 'a.html').write_bytes(source)
+    (tmp_path / 'page-2.html').write_bytes((samples / 'page-2.html').read_bytes())
+    archive['pages'][0]['sha256'] = sha256(source).hexdigest()
+    archive_path = tmp_path / 'archive.json'
+    archive_path.write_text(json.dumps(archive), encoding='utf-8')
+    scope = samples / 'scope.yaml'
+    seed = staged_workflow.load_monitor_scope_plan(scope).seed_url
+    page_two = f'{seed}?page=2'
+    headers = {'content-type': 'text/html'}
+    transport = _Transport({'https://example.com/robots.txt': (404, b'', {}), seed: (200, source, headers), page_two: (200, (samples / 'page-2.html').read_bytes(), headers)})
+    profile = tmp_path / 'profile.yaml'
+    profile.write_text('profile_id: sealed-profile\n')
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db')
+    monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport))
+    _historical_cli(scope, 'import-historical-baseline', '--archive-path', str(archive_path))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    complete = _historical_cli(scope, 'run-scope', *options)
+    assert complete['acquisition_result_v2']['counts']['unchanged'] == 1
+    assert complete['acquisition_result_v2']['counts']['valid_snapshots'] == 2
+    transport.requests.clear()
+    if scenario == 'redirect':
+        transport.responses[page_two] = (302, b'', {'location': 'https://example.com/moved'})
+        transport.responses['https://example.com/moved'] = (200, b'<html><body>Moved</body></html>', headers)
+    elif scenario == 'missing_archive_page':
+        transport.responses[seed] = (200, source.replace(b' href="?page=2"', b''), headers)
+    delivery = _historical_cli(scope, 'run-scope', *options)
+    assert delivery['acquisition_result']['status'] == 'succeeded'
+    v2 = delivery['acquisition_result_v2']
+    assert v2['counts']['valid_snapshots'] == v2['counts']['unresolved'] == 1
+    assert v2['summary']['checked'] == v2['summary']['succeeded'] == 0
+    manifest = _export_historical_cli(scope, delivery['job']['run_id'], tmp_path)
+    assert manifest['run']['parent_run_id'] == str(delivery['job']['run_id'])
+    if scenario == 'redirect':
+        assert transport.requests == ['https://example.com/robots.txt', seed, page_two, 'https://example.com/moved']
+    else:
+        assert transport.requests == ['https://example.com/robots.txt', seed]
+
+
+def test_page_limit_fixture_survives_windows_newlines(tmp_path, monkeypatch):
+    original = Path.write_text
+    def windows_write(path, data, *args, **kwargs):
+        if path.name == 'a.html':
+            data = data.replace('\n', '\r\n')
+        return original(path, data, *args, **kwargs)
+    monkeypatch.setattr(Path, 'write_text', windows_write)
+    test_scope_v2_page_limit_leaves_known_directory_unresolved(tmp_path, monkeypatch)
+
+def test_scope_v2_max_depth_skips_approved_child(tmp_path, monkeypatch):
+    plan = replace(_scope_plan(max_pages=3), allowed_page_prefixes=['/research'], max_depth=2)
+    plan = replace(plan, scope_fingerprint=staged_workflow.scope_identity_fingerprint(plan))
+    scope, profile = _write_authority(tmp_path, plan)
+    seed = plan.seed_url
+    headers = {'content-type': 'text/html'}
+    transport = _Transport({
+        seed + 'robots.txt': (404, b'', {}),
+        seed: (200, b'<main><a href="/research/one">One</a></main>', headers),
+        seed + 'research/one': (200, b'<main><a href="/research/two">Two</a></main>', headers),
+        seed + 'research/two': (200, b'<main>Two</main>', headers),
+    })
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db')
+    monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    _historical_cli(scope, 'bootstrap-scope', *options)
+    complete = _historical_cli(scope, 'run-scope', *options)
+    assert complete['acquisition_result_v2']['counts']['unchanged'] == 1
+    transport.requests.clear()
+    delivery = _historical_cli(scope, 'run-scope', *options, '--max-depth', '1')
+    v2 = delivery['acquisition_result_v2']
+    assert delivery['acquisition_result']['status'] == 'succeeded'
+    assert v2['counts']['valid_snapshots'] == v2['counts']['unresolved'] == 1
+    assert v2['summary']['checked'] == v2['summary']['succeeded'] == 0
+    assert transport.requests == [seed + 'robots.txt', seed, seed + 'research/one']
+
+
+def test_scope_v2_respects_reviewed_depth_boundary(tmp_path, monkeypatch):
+    plan = replace(_scope_plan(max_pages=3), allowed_page_prefixes=['/research'], max_depth=1)
+    plan = replace(plan, scope_fingerprint=staged_workflow.scope_identity_fingerprint(plan))
+    scope, profile = _write_authority(tmp_path, plan)
+    seed = plan.seed_url
+    headers = {'content-type': 'text/html'}
+    transport = _Transport({
+        seed + 'robots.txt': (404, b'', {}),
+        seed: (200, b'<main><a href="/research/one">One</a></main>', headers),
+        seed + 'research/one': (200, b'<main><a href="/research/two">Two</a></main>', headers),
+        seed + 'research/two': (200, b'<main>Two</main>', headers),
+    })
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db')
+    monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    _historical_cli(scope, 'bootstrap-scope', *options)
+    complete = _historical_cli(scope, 'run-scope', *options)
+    assert complete['acquisition_result_v2']['counts']['unchanged'] == 1
+
+
+@pytest.mark.parametrize("destination", ["https://example.com/moved", "https://example.com/research/"])
+def test_scope_v2_redirect_of_nonarchive_child_is_unresolved(tmp_path, monkeypatch, destination):
+    seed = 'https://example.com/research/'
+    plan = replace(_scope_plan(seed_url=seed), allowed_page_prefixes=['/research'], max_depth=1)
+    plan = replace(plan, scope_fingerprint=staged_workflow.scope_identity_fingerprint(plan))
+    scope, profile = _write_authority(tmp_path, plan)
+    headers = {'content-type': 'text/html'}
+    child = seed + 'page'
+    transport = _Transport({
+        'https://example.com/robots.txt': (404, b'', {}),
+        seed: (200, b'<main><a href="page">Page</a></main>', headers),
+        child: (200, b'<main>Page</main>', headers),
+        'https://example.com/moved': (200, b'<main>Moved</main>', headers),
+    })
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db')
+    monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    _historical_cli(scope, 'bootstrap-scope', *options)
+    assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts']['unchanged'] == 1
+    transport.responses[child] = (302, b'', {'location': destination})
+    delivery = _historical_cli(scope, 'run-scope', *options)
+    assert delivery['acquisition_result']['status'] == 'succeeded'
+    v2 = delivery['acquisition_result_v2']
+    assert v2['counts']['valid_snapshots'] == v2['counts']['unresolved'] == 1
+    assert v2['summary']['checked'] == v2['summary']['succeeded'] == 0
+@pytest.mark.parametrize('scenario', ['file_redirect', 'file_limit', 'file_limit_no_download'])
+def test_scope_v2_approved_file_coverage(tmp_path, monkeypatch, scenario):
+    import base64
+    from io import BytesIO
+    from pypdf import PdfWriter
+
+    seed = 'https://example.com/research/'
+    plan = replace(_scope_plan(seed_url=seed), allowed_page_prefixes=['/research'], allowed_file_prefixes=['/reports'], max_depth=1, max_files=2)
+    plan = replace(plan, scope_fingerprint=staged_workflow.scope_identity_fingerprint(plan))
+    scope, profile = _write_authority(tmp_path, plan)
+    writer = PdfWriter(); writer.add_blank_page(width=72, height=72)
+    buffer = BytesIO(); writer.write(buffer); pdf = buffer.getvalue()
+    urls = [f'https://example.com/reports/{i}.pdf' for i in (1, 2, 3)]
+    html = '<html><body>' + ''.join(f'<a href="{url}">Report {i}</a>' for i, url in enumerate(urls)) + '</body></html>'
+    responses = {'https://example.com/robots.txt': (404, b'', {}), seed: (200, html.encode(), {'content-type': 'text/html'})}
+    responses.update({url: (200, pdf, {'content-type': 'application/pdf'}) for url in urls})
+    responses['https://example.com/archive/1.pdf'] = (200, pdf, {'content-type': 'application/pdf'})
+    transport = _Transport(responses)
+    def compile_gateway(*args, **kwargs):
+        gateway = _governed_gateway(transport, budget_limit=20)
+        execute = gateway.registry.execute
+        def execute_binary(request):
+            result = execute(request)
+            if result.content is None or result.content.media_type != 'application/pdf':
+                return result
+            return result.model_copy(update={'content': result.content.model_copy(update={'text': base64.b64encode(pdf).decode('ascii'), 'metadata': {'representation': 'base64', 'sha256_scope': 'decoded-bytes'}})})
+        gateway.registry.execute = execute_binary
+        return gateway
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db')
+    monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow.settings, 'downloads_dir', tmp_path / 'downloads')
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', compile_gateway)
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md'), '--download-files']
+    if scenario == 'file_limit_no_download':
+        options.remove('--download-files')
+    _historical_cli(scope, 'bootstrap-scope', *options)
+    complete = _historical_cli(scope, 'run-scope', *options)
+    assert complete['acquisition_result_v2']['counts']['unchanged'] == 1
+    assert urls[2] not in transport.requests
+    transport.requests.clear()
+    if scenario == 'file_redirect':
+        responses[urls[0]] = (302, b'', {'location': 'https://example.com/archive/1.pdf'})
+    else:
+        options += ['--max-files', '1']
+    delivery = _historical_cli(scope, 'run-scope', *options)
+    assert delivery['acquisition_result']['status'] == 'succeeded'
+    v2 = delivery['acquisition_result_v2']
+    assert v2['counts']['unresolved'] == 1
+    assert v2['summary']['checked'] == v2['summary']['succeeded'] == 0
+    if scenario != 'file_redirect':
+        assert urls[1] not in transport.requests
+    else:
+        assert 'https://example.com/archive/1.pdf' in transport.requests
+
+
+def test_scope_v2_detects_confirmed_link_restoration(tmp_path, monkeypatch):
+    from hashlib import sha256
+    samples = Path(__file__).parent / 'fixtures' / 'historical_baseline'
+    archive = json.loads((samples / 'soa-archive-a.json').read_text())
+    url = 'https://www.soa.org/resources/research-reports/2025/research-ai-bulletin/'
+    before = f'<html><body><table><tr><td><a href="{url}">Report</a></td></tr></table></body></html>'.encode()
+    (tmp_path / 'soa-a.html').write_bytes(before)
+    archive['pages'][0]['sha256'] = sha256(before).hexdigest()
+    archive_path = tmp_path / 'archive.json'; archive_path.write_text(json.dumps(archive), encoding='utf-8')
+    scope = samples / 'soa-scope.yaml'; seed = staged_workflow.load_monitor_scope_plan(scope).seed_url
+    headers = {'content-type': 'text/html'}
+    transport = _Transport({'https://www.soa.org/robots.txt': (404, b'', {}), seed: (200, before.replace(f' href="{url}"'.encode(), b''), headers)})
+    profile = tmp_path / 'profile.yaml'; profile.write_text('profile_id: sealed-profile\n')
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db')
+    monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport, site_url=seed))
+    _historical_cli(scope, 'import-historical-baseline', '--archive-path', str(archive_path))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    removed = _historical_cli(scope, 'run-scope', *options)
+    assert removed['acquisition_result_v2']['counts']['updated'] == 1
+    assert _export_historical_cli(scope, removed['job']['run_id'], tmp_path)['discovered_items'][0]['item_state'] == 'missing'
+    transport.responses[seed] = (200, before, headers)
+    restored = _historical_cli(scope, 'run-scope', *options)
+    assert restored['acquisition_result']['status'] == 'succeeded'
+    assert _export_historical_cli(scope, restored['job']['run_id'], tmp_path)['discovered_items'][0]['item_state'] == 'existing'
+    assert restored['acquisition_result_v2']['counts']['updated'] == 1
+
+def test_scope_v2_requires_latest_complete_directory_pages(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from web_listening.blocks.monitor_scope_planner import compute_semantic_scope_fingerprint
+    samples = Path(__file__).parent / 'fixtures' / 'historical_baseline'
+    plan = replace(staged_workflow.load_monitor_scope_plan(samples / 'scope.yaml'), max_pages=3)
+    scope = tmp_path / 'scope.yaml'; scope.write_text(render_yaml_text(plan), encoding='utf-8')
+    archive = json.loads((samples / 'archive-a.json').read_text())
+    archive['scope_fingerprint'] = compute_semantic_scope_fingerprint(plan)
+    source = (samples / 'a.html').read_bytes().replace(b'</main>', b'<table><tr><td><a>Third</a><a>Extra</a></td></tr></table></main>')
+    (tmp_path / 'a.html').write_bytes(source)
+    (tmp_path / 'page-2.html').write_bytes((samples / 'page-2.html').read_bytes())
+    archive['pages'][0]['sha256'] = sha256(source).hexdigest()
+    archive_path = tmp_path / 'archive.json'; archive_path.write_text(json.dumps(archive), encoding='utf-8')
+    seed = plan.seed_url; headers = {'content-type': 'text/html'}
+    added = source.replace(b'<a>Third</a>', b'<a href="?page=3">Third</a>')
+    transport = _Transport({'https://example.com/robots.txt': (404, b'', {}), seed: (200, added, headers), seed + '?page=2': (200, (samples / 'page-2.html').read_bytes(), headers), seed + '?page=3': (200, b'<html><body>Third page</body></html>', headers)})
+    profile = tmp_path / 'profile.yaml'; profile.write_text('profile_id: sealed-profile\n')
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db')
+    monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport))
+    _historical_cli(scope, 'import-historical-baseline', '--archive-path', str(archive_path))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    complete = _historical_cli(scope, 'run-scope', *options)
+    assert complete['acquisition_result_v2']['counts']['updated'] == 1
+    assert complete['acquisition_result_v2']['counts']['valid_snapshots'] == 3
+    transport.requests.clear(); transport.responses[seed] = (200, source.replace(b'<a>Extra</a>', b'<a href="/reports/extra">Extra</a>'), headers)
+    omitted = _historical_cli(scope, 'run-scope', *options)
+    assert omitted['acquisition_result']['status'] == 'succeeded'
+    assert seed + '?page=3' not in transport.requests
+    assert omitted['acquisition_result_v2']['counts']['unresolved'] == 1
+    assert omitted['acquisition_result_v2']['summary']['succeeded'] == 0
+    transport.responses[seed] = (200, added, headers)
+    restored = _historical_cli(scope, 'run-scope', *options)
+    manifest = _export_historical_cli(scope, restored['job']['run_id'], tmp_path)
+    assert not any(item['url'] == 'https://example.com/reports/extra' and item['item_state'] == 'missing' for item in manifest['discovered_items'])
+    assert restored['acquisition_result_v2']['counts']['unchanged'] == 1
+
+@pytest.mark.parametrize("partial_new", [False, True])
+def test_scope_v2_does_not_infer_restoration_from_partial_run(tmp_path, monkeypatch, partial_new):
+    from hashlib import sha256
+    samples = Path(__file__).parent / 'fixtures' / 'historical_baseline'
+    archive = json.loads((samples / 'archive-a.json').read_text())
+    link = b'<a href="/reports/insurance-ai-survey">Insurance AI Survey</a>'
+    source = b'<html><body><table><tr><td>' + link + b'<a>More</a></td></tr></table><a href="?page=2">Next page</a></body></html>'
+    (tmp_path / 'a.html').write_bytes(source)
+    (tmp_path / 'page-2.html').write_bytes((samples / 'page-2.html').read_bytes())
+    archive['pages'][0]['sha256'] = sha256(source).hexdigest()
+    archive_path = tmp_path / 'archive.json'; archive_path.write_text(json.dumps(archive), encoding='utf-8')
+    scope = samples / 'scope.yaml'; seed = staged_workflow.load_monitor_scope_plan(scope).seed_url
+    headers = {'content-type': 'text/html'}
+    changed = (source.replace(b'<a>More</a>', b'<a href="/reports/new-report">More</a>') if partial_new else source.replace(b' href="/reports/insurance-ai-survey"', b''))
+    transport = _Transport({'https://example.com/robots.txt': (404, b'', {}), seed: (200, changed, headers), seed + '?page=2': (200, (samples / 'page-2.html').read_bytes(), headers)})
+    profile = tmp_path / 'profile.yaml'; profile.write_text('profile_id: sealed-profile\n')
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db')
+    monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport))
+    _historical_cli(scope, 'import-historical-baseline', '--archive-path', str(archive_path))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    partial = _historical_cli(scope, 'run-scope', *options, '--max-pages', '1')
+    assert partial['acquisition_result_v2']['counts']['unresolved'] == 1
+    transport.responses[seed] = (200, changed if partial_new else source, headers)
+    complete = _historical_cli(scope, 'run-scope', *options)
+    assert complete['acquisition_result_v2']['counts']['updated' if partial_new else 'unchanged'] == 1
+
+def test_scope_v2_tracking_only_ordinary_link_and_real_text(tmp_path, monkeypatch):
+    samples = Path(__file__).parent / 'fixtures' / 'historical_baseline'
+    scope = samples / 'soa-scope.yaml'; seed = staged_workflow.load_monitor_scope_plan(scope).seed_url
+    before = (samples / 'soa-a.html').read_bytes()
+    url = b'https://www.soa.org/resources/research-reports/2025/research-ai-bulletin/'
+    headers = {'content-type': 'text/html'}
+    transport = _Transport({'https://www.soa.org/robots.txt': (404, b'', {}), seed: (200, before.replace(url, url + b'?utm_source=mail'), headers)})
+    profile = tmp_path / 'profile.yaml'; profile.write_text('profile_id: sealed-profile\n')
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db')
+    monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport, site_url=seed))
+    _historical_cli(scope, 'import-historical-baseline', '--archive-path', str(samples / 'soa-archive-a.json'))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    tracking = _historical_cli(scope, 'run-scope', *options)
+    assert tracking['acquisition_result']['status'] == 'succeeded'
+    assert _export_historical_cli(scope, tracking['job']['run_id'], tmp_path)['discovered_items'][0]['item_state'] == 'existing'
+    assert tracking['acquisition_result_v2']['counts']['unchanged'] == 1
+    with closing(Storage(tmp_path / 'state.db')) as storage:
+        assert storage.get_crawl_run(tracking['job']['run_id']).pages_changed == 1
+        snapshots = storage.list_scope_page_snapshots(tracking['job']['scope_id'])
+        assert snapshots[0].content_hash != snapshots[-1].content_hash
+    transport.responses[seed] = (200, before.replace(url, url + b'?edition=2'), headers)
+    assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts']['updated'] == 1
+    transport.responses[seed] = (200, before.replace(b'Bulletin for actuarial AI', b'Revised bulletin'), headers)
+    assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts']['updated'] == 1
+
+
+@pytest.mark.parametrize('scenario', ['depth_boundary', 'redirect_duplicate', 'declared_pagination'])
+def test_scope_v2_directory_depth_and_redirect_boundaries(tmp_path, monkeypatch, scenario):
+    from hashlib import sha256
+    samples = Path(__file__).parent / 'fixtures' / 'historical_baseline'
+    archive = json.loads((samples / 'archive-a.json').read_text())
+    source = (samples / 'a.html').read_bytes().replace(b' rel="next"', b'')
+    (tmp_path / 'a.html').write_bytes(source)
+    (tmp_path / 'page-2.html').write_bytes((samples / 'page-2.html').read_bytes())
+    archive['pages'][0]['sha256'] = sha256(source).hexdigest()
+    archive_path = tmp_path / 'archive.json'; archive_path.write_text(json.dumps(archive), encoding='utf-8')
+    scope = samples / 'scope.yaml'; seed = staged_workflow.load_monitor_scope_plan(scope).seed_url
+    page2 = seed + '?page=2'; headers = {'content-type': 'text/html'}
+    extra = b'<a href="?page=3">Third</a><a href="/reports/new-report">New</a>'
+    if scenario == 'declared_pagination':
+        extra = extra.replace(b'<a href="?page=3">', b'<a rel="next" href="?page=3">')
+    page2body = (samples / 'page-2.html').read_bytes().replace(b'</main>', extra + b'</main>')
+    transport = _Transport({'https://example.com/robots.txt': (404, b'', {}), seed: (200, source, headers), page2: (200, page2body, headers)})
+    profile = tmp_path / 'profile.yaml'; profile.write_text('profile_id: sealed-profile\n')
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db')
+    monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport))
+    _historical_cli(scope, 'import-historical-baseline', '--archive-path', str(archive_path))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    if scenario == 'redirect_duplicate':
+        transport.responses[page2] = (302, b'', {'location': seed})
+        run = _historical_cli(scope, 'run-scope', *options)
+        assert run['acquisition_result']['status'] == 'succeeded'
+        assert run['acquisition_result_v2']['counts']['unresolved'] == 1
+        assert run['acquisition_result_v2']['summary']['checked'] == 0
+    elif scenario == 'declared_pagination':
+        run = _historical_cli(scope, 'run-scope', *options)
+        assert run['acquisition_result_v2']['counts']['unresolved'] == 1
+    else:
+        first = _historical_cli(scope, 'run-scope', *options)
+        assert first['acquisition_result_v2']['counts']['updated'] == 1
+        for _ in range(2):
+            run = _historical_cli(scope, 'run-scope', *options)
+            assert run['acquisition_result_v2']['counts']['unchanged'] == 1
+            assert _export_historical_cli(scope, run['job']['run_id'], tmp_path)['status']['counts']['changed_items'] == 0
+@pytest.mark.parametrize('keep_change', [True, False])
+def test_scope_v2_content_compares_last_complete_run(tmp_path, monkeypatch, keep_change):
+    samples = Path(__file__).parent / 'fixtures' / 'historical_baseline'
+    scope = samples / 'scope.yaml'; seed = staged_workflow.load_monitor_scope_plan(scope).seed_url
+    original = (samples / 'a.html').read_bytes()
+    changed = original.replace(b'Insurance AI Survey', b'Revised Insurance AI Survey')
+    headers = {'content-type': 'text/html'}
+    transport = _Transport({'https://example.com/robots.txt': (404, b'', {}), seed: (200, changed, headers), seed + '?page=2': (200, (samples / 'page-2.html').read_bytes(), headers)})
+    profile = tmp_path / 'profile.yaml'; profile.write_text('profile_id: sealed-profile\n')
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db')
+    monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport))
+    _historical_cli(scope, 'import-historical-baseline', '--archive-path', str(samples / 'archive-a.json'))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    partial = _historical_cli(scope, 'run-scope', *options, '--max-pages', '1')
+    assert partial['acquisition_result_v2']['counts']['unresolved'] == 1
+    transport.responses[seed] = (200, changed if keep_change else original, headers)
+    complete = _historical_cli(scope, 'run-scope', *options)
+    assert complete['acquisition_result']['status'] == 'succeeded'
+    manifest = _export_historical_cli(scope, complete['job']['run_id'], tmp_path)
+    assert manifest['run']['parent_run_id'] == str(complete['job']['run_id'])
+    seed_item, = [i for i in manifest['discovered_items'] if i['url'] == seed]
+    assert seed_item['item_state'] == ('changed' if keep_change else 'existing')
+    assert manifest['status']['counts']['changed_items'] == (1 if keep_change else 0)
+    assert complete['acquisition_result_v2']['counts']['updated' if keep_change else 'unchanged'] == 1
+    with closing(Storage(tmp_path / 'state.db')) as storage:
+        assert storage.get_crawl_run(complete['job']['run_id']).pages_changed == (0 if keep_change else 1)
+
+
+def test_scope_v2_tracking_only_strong_link(tmp_path, monkeypatch):
+    from hashlib import sha256
+    samples = Path(__file__).parent / 'fixtures' / 'historical_baseline'
+    archive = json.loads((samples / 'soa-archive-a.json').read_text())
+    url = b'https://www.soa.org/resources/research-reports/2025/research-ai-bulletin/'
+    source = (samples / 'soa-a.html').read_bytes().replace(b'<a href="' + url + b'">Bulletin for actuarial AI</a>', b'<strong><a href="' + url + b'">Bulletin for actuarial AI</a></strong>')
+    (tmp_path / 'soa-a.html').write_bytes(source); archive['pages'][0]['sha256'] = sha256(source).hexdigest()
+    archive_path = tmp_path / 'archive.json'; archive_path.write_text(json.dumps(archive), encoding='utf-8')
+    scope = samples / 'soa-scope.yaml'; seed = staged_workflow.load_monitor_scope_plan(scope).seed_url
+    headers = {'content-type': 'text/html'}
+    transport = _Transport({'https://www.soa.org/robots.txt': (404, b'', {}), seed: (200, source.replace(url, url + b'?utm_source=mail'), headers)})
+    profile = tmp_path / 'profile.yaml'; profile.write_text('profile_id: sealed-profile\n')
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db')
+    monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport, site_url=seed))
+    _historical_cli(scope, 'import-historical-baseline', '--archive-path', str(archive_path))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    run = _historical_cli(scope, 'run-scope', *options)
+    assert _export_historical_cli(scope, run['job']['run_id'], tmp_path)['discovered_items'][0]['item_state'] == 'existing'
+    assert run['acquisition_result_v2']['counts']['unchanged'] == 1
+    with closing(Storage(tmp_path / 'state.db')) as storage:
+        assert storage.get_crawl_run(run['job']['run_id']).pages_changed == 1
+    transport.responses[seed] = (200, source.replace(url, url + b'?edition=2'), headers)
+    assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts']['updated'] == 1
+    transport.responses[seed] = (200, source.replace(b'Bulletin for actuarial AI', b'Revised bulletin'), headers)
+    assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts']['updated'] == 1
+@pytest.mark.parametrize('scenario', ['quality', 'file_limit', 'legacy'])
+def test_scope_v2_incomplete_files_cannot_be_history_basis(tmp_path, monkeypatch, scenario):
+    import base64
+    from hashlib import sha256
+    from io import BytesIO
+    from pypdf import PdfWriter
+    from web_listening.blocks.monitor_scope_planner import compute_semantic_scope_fingerprint
+    samples = Path(__file__).parent / 'fixtures' / 'historical_baseline'
+    plan = replace(staged_workflow.load_monitor_scope_plan(samples / 'soa-scope.yaml'), max_files=2)
+    scope = tmp_path / 'scope.yaml'; scope.write_text(render_yaml_text(plan), encoding='utf-8')
+    archive = json.loads((samples / 'soa-archive-a.json').read_text())
+    archive['scope_fingerprint'] = compute_semantic_scope_fingerprint(plan)
+    seed = plan.seed_url
+    urls = [f'https://www.soa.org/resources/research-reports/2025/{i}.pdf' for i in (1, 2)]
+    source = (samples / 'soa-a.html').read_bytes().replace(b'</main>', ('<a href="' + urls[0] + '">File one</a><a href="' + urls[1] + '">File two</a><table><tr><td><a>New study</a></td></tr></table></main>').encode())
+    (tmp_path / 'soa-a.html').write_bytes(source); archive['pages'][0]['sha256'] = sha256(source).hexdigest()
+    archive_path = tmp_path / 'archive.json'; archive_path.write_text(json.dumps(archive), encoding='utf-8')
+    writer = PdfWriter(); writer.add_blank_page(width=72, height=72)
+    buffer = BytesIO(); writer.write(buffer); pdf = buffer.getvalue()
+    headers = {'content-type': 'text/html'}
+    changed = source.replace(b'<a>New study</a>', b'<a href="/resources/research-reports/2026/new-study/">New study</a>')
+    responses = {'https://www.soa.org/robots.txt': (404, b'', {}), seed: (200, changed, headers)}
+    responses.update({url: (200, pdf, {'content-type': 'application/pdf'}) for url in urls})
+    transport = _Transport(responses); quality_failure = scenario == 'quality'
+    def compile_gateway(*args, **kwargs):
+        gateway = _governed_gateway(transport, budget_limit=20, site_url=seed)
+        execute = gateway.registry.execute
+        def execute_binary(request):
+            result = execute(request)
+            if result.content is None or result.content.media_type != 'application/pdf':
+                return result
+            if quality_failure and str(request.url) == urls[0]:
+                return result
+            return result.model_copy(update={'content': result.content.model_copy(update={'text': base64.b64encode(pdf).decode('ascii'), 'metadata': {'representation': 'base64', 'sha256_scope': 'decoded-bytes'}})})
+        gateway.registry.execute = execute_binary
+        return gateway
+    profile = tmp_path / 'profile.yaml'; profile.write_text('profile_id: sealed-profile\n')
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db')
+    monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow.settings, 'downloads_dir', tmp_path / 'downloads')
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', compile_gateway)
+    _historical_cli(scope, 'import-historical-baseline', '--archive-path', str(archive_path))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md'), '--download-files']
+    partial = _historical_cli(scope, 'run-scope', *options, *(['--max-files', '1'] if scenario == 'file_limit' else []), code=1 if quality_failure else 0)
+    if scenario == 'legacy':
+        assert partial['acquisition_result_v2']['full_success']
+    else:
+        assert partial['acquisition_result_v2']['counts']['failed' if quality_failure else 'unresolved'] == 1
+    if scenario == 'legacy':
+        with closing(Storage(tmp_path / 'state.db')) as storage:
+            job = storage.get_job(partial['job']['job_id'])
+            storage.update_job(job.job_id, acquisition_result=job.acquisition_result)
+    partial_manifest = _export_historical_cli(scope, partial['job']['run_id'], tmp_path)
+    link = 'https://www.soa.org/resources/research-reports/2026/new-study/'
+    assert any(i['url'] == link and i['item_state'] == 'new' for i in partial_manifest['discovered_items'])
+    quality_failure = False
+    complete = _historical_cli(scope, 'run-scope', *options)
+    manifest = _export_historical_cli(scope, complete['job']['run_id'], tmp_path)
+    assert manifest['run']['parent_run_id'] == str(complete['job']['run_id'])
+    assert any(i['url'] == link and i['item_state'] == 'existing' for i in manifest['discovered_items'])
+    assert complete['acquisition_result_v2']['counts']['updated'] == 1
+@pytest.mark.parametrize('scenario', ['persisted_change', 'reverted', 'legacy', 'complete_without_body'])
+def test_scope_v2_file_content_uses_last_complete_observation(tmp_path, monkeypatch, scenario):
+    import base64
+    from hashlib import sha256
+    from io import BytesIO
+    from pypdf import PdfWriter
+    from web_listening.blocks.monitor_scope_planner import compute_semantic_scope_fingerprint
+    samples = Path(__file__).parent / 'fixtures' / 'historical_baseline'
+    plan = replace(staged_workflow.load_monitor_scope_plan(samples / 'soa-scope.yaml'), max_files=2)
+    scope = tmp_path / 'scope.yaml'; scope.write_text(render_yaml_text(plan), encoding='utf-8')
+    archive = json.loads((samples / 'soa-archive-a.json').read_text())
+    archive['scope_fingerprint'] = compute_semantic_scope_fingerprint(plan)
+    seed = plan.seed_url; urls = [f'https://www.soa.org/resources/research-reports/2025/{i}.pdf' for i in (1, 2)]
+    source = (samples / 'soa-a.html').read_bytes().replace(b'</main>', (''.join(f'<a href="{u}">File</a>' for u in urls) + '</main>').encode())
+    (tmp_path / 'soa-a.html').write_bytes(source); archive['pages'][0]['sha256'] = sha256(source).hexdigest()
+    archive_path = tmp_path / 'archive.json'; archive_path.write_text(json.dumps(archive), encoding='utf-8')
+    def pdf(width):
+        writer = PdfWriter(); writer.add_blank_page(width=width, height=72)
+        buffer = BytesIO(); writer.write(buffer); return buffer.getvalue()
+    old, new = pdf(72), pdf(144); headers = {'content-type': 'text/html'}
+    responses = {'https://www.soa.org/robots.txt': (404, b'', {}), seed: (200, source, headers)}
+    responses.update({u: (200, old, {'content-type': 'application/pdf'}) for u in urls})
+    transport = _Transport(responses)
+    def compile_gateway(*args, **kwargs):
+        gateway = _governed_gateway(transport, budget_limit=20, site_url=seed)
+        execute = gateway.registry.execute
+        def execute_binary(request):
+            result = execute(request)
+            if result.content is None or result.content.media_type != 'application/pdf':
+                return result
+            body = transport.responses[str(result.final_url)][1]
+            return result.model_copy(update={'content': result.content.model_copy(update={'text': base64.b64encode(body).decode('ascii'), 'metadata': {'representation': 'base64', 'sha256_scope': 'decoded-bytes'}})})
+        gateway.registry.execute = execute_binary
+        return gateway
+    profile = tmp_path / 'profile.yaml'; profile.write_text('profile_id: sealed-profile\n')
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db')
+    monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow.settings, 'downloads_dir', tmp_path / 'downloads')
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', compile_gateway)
+    _historical_cli(scope, 'import-historical-baseline', '--archive-path', str(archive_path))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md'), '--download-files']
+    baseline = _historical_cli(scope, 'run-scope', *options)
+    assert baseline['acquisition_result_v2']['counts']['unchanged'] == 1
+    if scenario == 'legacy':
+        with closing(Storage(tmp_path / 'state.db')) as storage:
+            job = storage.get_job(baseline['job']['job_id'])
+            storage.update_job(job.job_id, acquisition_result=job.acquisition_result)
+    if scenario == 'complete_without_body':
+        observe_options = [option for option in options if option != '--download-files']
+        assert _historical_cli(scope, 'run-scope', *observe_options)['acquisition_result_v2']['counts']['unchanged'] == 1
+    responses[urls[0]] = (200, new, {'content-type': 'application/pdf'})
+    partial = _historical_cli(scope, 'run-scope', *options, '--max-files', '1')
+    assert partial['acquisition_result_v2']['counts']['unresolved'] == 1
+    partial_manifest = _export_historical_cli(scope, partial['job']['run_id'], tmp_path)
+    partial_item, = [i for i in partial_manifest['discovered_items'] if i['url'] == urls[0]]
+    assert partial_item['item_state'] == ('existing' if scenario == 'legacy' else 'changed')
+    if scenario == 'reverted':
+        responses[urls[0]] = (200, old, {'content-type': 'application/pdf'})
+    complete = _historical_cli(scope, 'run-scope', *options)
+    assert complete['acquisition_result']['status'] == 'succeeded'
+    manifest = _export_historical_cli(scope, complete['job']['run_id'], tmp_path)
+    assert manifest['run']['parent_run_id'] == str(complete['job']['run_id'])
+    item, = [i for i in manifest['discovered_items'] if i['url'] == urls[0]]
+    expect_change = scenario in {'persisted_change', 'complete_without_body'}
+    assert item['item_state'] == ('changed' if expect_change else 'existing')
+    assert complete['acquisition_result_v2']['counts']['updated' if expect_change else 'unchanged'] == 1
+    with closing(Storage(tmp_path / 'state.db')) as storage:
+        assert storage.get_crawl_run(complete['job']['run_id']).files_changed == (1 if scenario == 'reverted' else 0)
+
+
+@pytest.mark.parametrize("declared", [False, True])
+def test_scope_v2_in_scope_distinct_page_redirect_is_complete(tmp_path, monkeypatch, declared):
+    from hashlib import sha256
+    from web_listening.blocks.monitor_scope_planner import compute_semantic_scope_fingerprint
+    samples = Path(__file__).parent / 'fixtures' / 'historical_baseline'
+    plan = replace(staged_workflow.load_monitor_scope_plan(samples / 'scope.yaml'), max_pages=3)
+    scope = tmp_path / 'scope.yaml'; scope.write_text(render_yaml_text(plan), encoding='utf-8')
+    archive = json.loads((samples / 'archive-a.json').read_text()); archive['scope_fingerprint'] = compute_semantic_scope_fingerprint(plan)
+    source = (samples / 'a.html').read_bytes().replace(b'</main>', b'<table><tr><td><a>Third</a></td></tr></table></main>')
+    (tmp_path / 'a.html').write_bytes(source); (tmp_path / 'page-2.html').write_bytes((samples / 'page-2.html').read_bytes())
+    archive['pages'][0]['sha256'] = sha256(source).hexdigest(); archive_path = tmp_path / 'archive.json'; archive_path.write_text(json.dumps(archive), encoding='utf-8')
+    seed = plan.seed_url; original = seed + '?page=3'; final = seed + '?page=3-final'; headers = {'content-type': 'text/html'}
+    current = source.replace(b'<a>Third</a>', b'<a rel="next" href="?page=3">Third</a>' if declared else b'<a href="?page=3">Third</a>')
+    transport = _Transport({'https://example.com/robots.txt': (404, b'', {}), seed: (200, current, headers), seed + '?page=2': (200, (samples / 'page-2.html').read_bytes(), headers), original: (301, b'', {'location': final}), final: (200, b'<html><body><a href="/reports/new-study">New</a></body></html>', headers)})
+    profile = tmp_path / 'profile.yaml'; profile.write_text('profile_id: sealed-profile\n')
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db'); monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport, budget_limit=20))
+    _historical_cli(scope, 'import-historical-baseline', '--archive-path', str(archive_path))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    first = _historical_cli(scope, 'run-scope', *options); assert first['acquisition_result_v2']['counts']['updated'] == 1
+    for _ in range(2):
+        run = _historical_cli(scope, 'run-scope', *options)
+        assert run['acquisition_result']['status'] == 'succeeded'
+        manifest = _export_historical_cli(scope, run['job']['run_id'], tmp_path)
+        assert any(i['url'] == 'https://example.com/reports/new-study' and i['item_state'] == 'existing' for i in manifest['discovered_items'])
+        assert run['acquisition_result_v2']['counts']['unchanged'] == 1
+@pytest.mark.parametrize('strong', [False, True])
+@pytest.mark.parametrize('encoded_close', [False, True])
+def test_scope_v2_tracking_with_business_query_in_both_directions(tmp_path, monkeypatch, strong, encoded_close):
+    from hashlib import sha256
+    samples = Path(__file__).parent / 'fixtures' / 'historical_baseline'
+    archive = json.loads((samples / 'soa-archive-a.json').read_text())
+    raw_url = b'https://www.soa.org/resources/research-reports/2025/research-ai-bulletin/'
+    url = raw_url + (b'?edition=2%29' if encoded_close else b'?edition=2')
+    source = (samples / 'soa-a.html').read_bytes().replace(raw_url, url)
+    if strong:
+        source = source.replace(b'<a href="' + url + b'">Bulletin for actuarial AI</a>', b'<strong><a href="' + url + b'">Bulletin for actuarial AI</a></strong>')
+    (tmp_path / 'soa-a.html').write_bytes(source); archive['pages'][0]['sha256'] = sha256(source).hexdigest()
+    archive_path = tmp_path / 'archive.json'; archive_path.write_text(json.dumps(archive), encoding='utf-8')
+    scope = samples / 'soa-scope.yaml'; seed = staged_workflow.load_monitor_scope_plan(scope).seed_url
+    headers = {'content-type': 'text/html'}
+    transport = _Transport({'https://www.soa.org/robots.txt': (404, b'', {}), seed: (200, source, headers)})
+    profile = tmp_path / 'profile.yaml'; profile.write_text('profile_id: sealed-profile\n')
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db'); monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport, site_url=seed))
+    _historical_cli(scope, 'import-historical-baseline', '--archive-path', str(archive_path))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts']['unchanged'] == 1
+    for body in (source.replace(url, url + b'&amp;utm_source=mail'), source):
+        transport.responses[seed] = (200, body, headers)
+        run = _historical_cli(scope, 'run-scope', *options)
+        assert run['acquisition_result']['status'] == 'succeeded'
+        assert _export_historical_cli(scope, run['job']['run_id'], tmp_path)['discovered_items'][0]['item_state'] == 'existing'
+        assert run['acquisition_result_v2']['counts']['unchanged'] == 1
+        with closing(Storage(tmp_path / 'state.db')) as storage:
+            assert storage.get_crawl_run(run['job']['run_id']).pages_changed == 1
+    transport.responses[seed] = (200, source.replace(b'edition=2', b'edition=3'), headers)
+    assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts']['updated'] == 1
+
+
+def test_scope_v2_redirected_historical_pagination_is_complete(tmp_path, monkeypatch):
+    samples = Path(__file__).parent / 'fixtures' / 'historical_baseline'
+    scope = samples / 'scope.yaml'; seed = staged_workflow.load_monitor_scope_plan(scope).seed_url
+    page2 = seed + '?page=2'; final = seed + '?page=2-final'; headers = {'content-type': 'text/html'}
+    transport = _Transport({'https://example.com/robots.txt': (404, b'', {}), seed: (200, (samples / 'a.html').read_bytes(), headers), page2: (301, b'', {'location': final}), final: (200, (samples / 'page-2.html').read_bytes(), headers)})
+    profile = tmp_path / 'profile.yaml'; profile.write_text('profile_id: sealed-profile\n')
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db'); monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport))
+    _historical_cli(scope, 'import-historical-baseline', '--archive-path', str(samples / 'archive-a.json'))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    for _ in range(2):
+        run = _historical_cli(scope, 'run-scope', *options)
+        assert run['acquisition_result']['status'] == 'succeeded'
+        assert run['acquisition_result_v2']['counts']['valid_snapshots'] == 2
+        assert run['acquisition_result_v2']['counts']['unchanged'] == 1
+    changed_page = (samples / 'page-2.html').read_bytes().replace(b'Intelligence Bulletin', b'Revised Intelligence Bulletin')
+    transport.responses[final] = (200, changed_page, headers)
+    changed = _historical_cli(scope, 'run-scope', *options)
+    assert changed['acquisition_result_v2']['counts']['updated'] == 1
+    manifest = _export_historical_cli(scope, changed['job']['run_id'], tmp_path)
+    item, = [i for i in manifest['discovered_items'] if i['url'] == page2]
+    assert item['item_state'] == 'changed'
+    assert manifest['status']['counts']['changed_items'] == 1
+
+
+def _round8_soa(tmp_path, monkeypatch, baseline, observed):
+    from hashlib import sha256
+    samples = Path(__file__).parent / 'fixtures' / 'historical_baseline'
+    archive = json.loads((samples / 'soa-archive-a.json').read_text())
+    (tmp_path / 'soa-a.html').write_bytes(baseline); archive['pages'][0]['sha256'] = sha256(baseline).hexdigest()
+    archive_path = tmp_path / 'archive.json'; archive_path.write_text(json.dumps(archive), encoding='utf-8')
+    scope = tmp_path / 'scope.yaml'; scope.write_bytes((samples / 'soa-scope.yaml').read_bytes())
+    seed = staged_workflow.load_monitor_scope_plan(scope).seed_url
+    transport = _Transport({'https://www.soa.org/robots.txt': (404, b'', {}), seed: (200, observed, {'content-type': 'text/html'})})
+    profile = tmp_path / 'profile.yaml'; profile.write_text('profile_id: sealed-profile\n')
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db'); monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport, site_url=seed))
+    receipt = _historical_cli(scope, 'import-historical-baseline', '--archive-path', str(archive_path))
+    return scope, seed, profile, transport, receipt
+
+
+def test_scope_v2_tracking_preserves_emphasis_punctuation(tmp_path, monkeypatch):
+    url = b'https://www.soa.org/resources/research-reports/2025/research-ai-bulletin/?edition=2'
+    source = b'<html><body><strong><a href="' + url + b'">Bulletin for actuarial AI</a>.</strong></body></html>'
+    scope, seed, profile, transport, _ = _round8_soa(tmp_path, monkeypatch, source, source)
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    for body, expected in [(source, 'unchanged'), (source.replace(url, url + b'&amp;utm_source=mail'), 'unchanged'), (source.replace(url, url + b'&amp;utm_source=mail').replace(b'</a>.', b'</a>!'), 'updated'), (source, 'updated'), (source.replace(url, url + b'&amp;utm_source=mail'), 'unchanged'), (source, 'unchanged'), (source.replace(b'edition=2', b'edition=3'), 'updated')]:
+        transport.responses[seed] = (200, body, {'content-type': 'text/html'})
+        result = _historical_cli(scope, 'run-scope', *options)
+        assert result['acquisition_result']['status'] == 'succeeded'
+        assert result['acquisition_result_v2']['counts'][expected] == 1
+        manifest = _export_historical_cli(scope, result['job']['run_id'], tmp_path)
+        assert manifest['status']['counts']['changed_items'] == (expected == 'updated')
+
+
+@pytest.mark.parametrize('surface', ['api', 'mcp'])
+def test_scope_v2_shared_entrypoint_supplies_following_cli_history(tmp_path, monkeypatch, surface):
+    from web_listening.mcp.tools import web_listening_run_scope
+    url = 'https://www.soa.org/resources/research-reports/2026/new-study/'
+    source = b'<html><body><table><tr><td><a>Study</a></td></tr></table></body></html>'
+    added = source.replace(b'<a>Study</a>', f'<a href="{url}">Study</a>'.encode())
+    scope, seed, profile, transport, receipt = _round8_soa(tmp_path, monkeypatch, source, added)
+    scope_id = receipt['baseline']['scope_id']; client = TestClient(create_app())
+    if surface == 'api':
+        response = client.post(f'/api/v1/monitor-scopes/{scope_id}/run', json={'scope_path': str(scope), 'acquisition_profile_path': str(profile), 'report_path': str(tmp_path / 'api.md')})
+        assert response.status_code == 201, response.text
+        job = response.json()
+    else:
+        result = web_listening_run_scope(str(scope), acquisition_profile_path=str(profile), report_path=str(tmp_path / 'mcp.md'))
+        assert result['ok'] is True
+        with closing(Storage(tmp_path / 'state.db')) as storage:
+            job = storage.list_jobs(scope_id=scope_id, job_type='scope.run', limit=1)[0].model_dump(mode='json')
+    assert job['status'] == 'completed'
+    stored = client.get(f"/api/v1/jobs/{job['job_id']}/payload").json()
+    assert stored['acquisition_result_v2']['counts']['updated'] == 1
+    transport.responses[seed] = (200, source, {'content-type': 'text/html'})
+    run = _historical_cli(scope, 'run-scope', '--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'cli.md'))
+    manifest = _export_historical_cli(scope, run['job']['run_id'], tmp_path)
+    assert any(i['url'] == url and i['item_state'] == 'missing' for i in manifest['discovered_items'])
+    assert run['acquisition_result_v2']['counts']['updated'] == 1
+
+
+def test_scope_v2_run_manifest_basis_is_frozen_before_job_delivery(tmp_path, monkeypatch):
+    from web_listening.blocks import job_orchestration
+    url = 'https://www.soa.org/resources/research-reports/2026/new-study/'
+    source = f'<html><body><table><tr><td><a href="{url}">Study</a></td></tr></table></body></html>'.encode()
+    absent = source.replace(f' href="{url}"'.encode(), b'')
+    scope, seed, profile, transport, _ = _round8_soa(tmp_path, monkeypatch, source, absent)
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    original = job_orchestration.persist_job_result; captured = {}
+    def delay_job(**kwargs):
+        if kwargs.get('job_type') == 'scope.run' and kwargs.get('run_id') == 2:
+            run = _historical_cli(scope, 'run-scope', *options)
+            captured['run'] = run
+            captured['first'] = _export_historical_cli(scope, run['job']['run_id'], tmp_path)
+        return original(**kwargs)
+    monkeypatch.setattr(job_orchestration, 'persist_job_result', delay_job)
+    _historical_cli(scope, 'run-scope', *options)
+    run = captured['run']; again = _export_historical_cli(scope, run['job']['run_id'], tmp_path)
+    assert run['acquisition_result_v2']['counts']['updated'] == 1
+    assert captured['first']['discovered_items'] == again['discovered_items']
+    assert captured['first']['status']['counts']['changed_items'] == again['status']['counts']['changed_items']
+    assert any(i['url'] == url and i['item_state'] == 'missing' for i in again['discovered_items'])
+@pytest.mark.parametrize('surface', ['api', 'mcp'])
+def test_scope_shared_entrypoint_incomplete_run_is_not_history(tmp_path, monkeypatch, surface):
+    from web_listening.mcp.tools import web_listening_run_scope
+    samples = Path(__file__).parent / 'fixtures' / 'historical_baseline'
+    scope = tmp_path / 'scope.yaml'; scope.write_bytes((samples / 'scope.yaml').read_bytes())
+    seed = staged_workflow.load_monitor_scope_plan(scope).seed_url
+    original = (samples / 'a.html').read_bytes(); changed = original.replace(b'Insurance AI Survey', b'Revised Insurance AI Survey')
+    headers = {'content-type': 'text/html'}
+    transport = _Transport({'https://example.com/robots.txt': (404, b'', {}), seed: (200, changed, headers), seed + '?page=2': (200, (samples / 'page-2.html').read_bytes(), headers)})
+    profile = tmp_path / 'profile.yaml'; profile.write_text('profile_id: sealed-profile\n')
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db'); monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport))
+    receipt = _historical_cli(scope, 'import-historical-baseline', '--archive-path', str(samples / 'archive-a.json'))
+    scope_id = receipt['baseline']['scope_id']; client = TestClient(create_app())
+    if surface == 'api':
+        response = client.post(f'/api/v1/monitor-scopes/{scope_id}/run', json={'scope_path': str(scope), 'acquisition_profile_path': str(profile), 'report_path': str(tmp_path / 'api.md'), 'max_pages': 1})
+        assert response.status_code == 201, response.text
+        job = response.json()
+    else:
+        result = web_listening_run_scope(str(scope), acquisition_profile_path=str(profile), report_path=str(tmp_path / 'mcp.md'), max_pages=1)
+        assert result['ok'] is True
+        with closing(Storage(tmp_path / 'state.db')) as storage:
+            job = storage.list_jobs(scope_id=scope_id, job_type='scope.run', limit=1)[0].model_dump(mode='json')
+    assert job['status'] == 'completed'
+    payload = client.get(f"/api/v1/jobs/{job['job_id']}/payload").json()
+    assert payload['acquisition_result_v2']['counts']['unresolved'] == 1
+    transport.responses[seed] = (200, original, headers)
+    complete = _historical_cli(scope, 'run-scope', '--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'cli.md'))
+    assert complete['acquisition_result_v2']['counts']['unchanged'] == 1
+
+def test_scope_manifest_legacy_run_without_frozen_basis_is_conservative(tmp_path, monkeypatch):
+    url = 'https://www.soa.org/resources/research-reports/2026/new-study/'
+    source = b'<html><body><table><tr><td><a>Study</a></td></tr></table></body></html>'
+    added = source.replace(b'<a>Study</a>', f'<a href="{url}">Study</a>'.encode())
+    scope, seed, profile, transport, _ = _round8_soa(tmp_path, monkeypatch, source, added)
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    _historical_cli(scope, 'run-scope', *options)
+    transport.responses[seed] = (200, source, {'content-type': 'text/html'})
+    run = _historical_cli(scope, 'run-scope', *options)
+    first = _export_historical_cli(scope, run['job']['run_id'], tmp_path)
+    assert any(i['url'] == url and i['item_state'] == 'missing' for i in first['discovered_items'])
+    with closing(Storage(tmp_path / 'state.db')) as storage:
+        snapshot, = storage.list_page_snapshots_for_run(run['job']['scope_id'], run['job']['run_id'])
+        metadata = dict(snapshot.metadata_json); metadata.pop('archive_comparison_run_ids')
+        storage.conn.execute('UPDATE page_snapshots SET metadata_json = ? WHERE id = ?', (json.dumps(metadata), snapshot.id))
+        storage.conn.commit()
+    legacy = _export_historical_cli(scope, run['job']['run_id'], tmp_path)
+    assert not any(i['url'] == url and i['item_state'] == 'missing' for i in legacy['discovered_items'])
+@pytest.mark.parametrize('strong', [False, True])
+@pytest.mark.parametrize('business_query', [False, True])
+@pytest.mark.parametrize('suffix', ['—Draft🌱', '—Draft?x', '—Draft+%25#片段'])
+def test_scope_v2_tracking_preserves_unicode_after_link(tmp_path, monkeypatch, strong, business_query, suffix):
+    url = 'https://www.soa.org/resources/research-reports/2025/research-ai-bulletin/' + ('?edition=2' if business_query else '')
+    separator = '&amp;' if business_query else '?'
+    link = f'<a href="{url}">Bulletin</a>'
+    body = f'<strong>{link}{suffix}</strong>' if strong else f'{link}{suffix}'
+    source = f'<html><body><main>{body}</main></body></html>'.encode()
+    scope, seed, profile, transport, _ = _round8_soa(tmp_path, monkeypatch, source, source)
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    tracked = source.replace(url.encode(), (url + separator + 'utm_source=mail').encode())
+    final = tracked.replace(b'Draft', b'Final')
+    restored = source.replace(b'Draft', b'Final')
+    for current, expected in [(source, 'unchanged'), (tracked, 'unchanged'), (final, 'updated'), (restored, 'unchanged')]:
+        transport.responses[seed] = (200, current, {'content-type': 'text/html'})
+        run = _historical_cli(scope, 'run-scope', *options)
+        assert run['acquisition_result']['status'] == 'succeeded'
+        assert run['acquisition_result_v2']['counts'][expected] == 1
+        manifest = _export_historical_cli(scope, run['job']['run_id'], tmp_path)
+        assert manifest['status']['counts']['changed_items'] == (expected == 'updated')
+    with closing(Storage(tmp_path / 'state.db')) as storage:
+        snapshots = storage.list_scope_page_snapshots(run['job']['scope_id'])
+        assert len({s.content_hash for s in snapshots}) > 1
+    changed_url = restored.replace((b'edition=2' if business_query else url.encode()), (b'edition=3' if business_query else (url + '?edition=3').encode()))
+    transport.responses[seed] = (200, changed_url, {'content-type': 'text/html'})
+    assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts']['updated'] == 1
+@pytest.mark.parametrize('case', ['fragment', 'image', 'repeated', 'query_order'])
+def test_scope_v2_tracking_only_html_link_variants(tmp_path, monkeypatch, case):
+    base = 'https://www.soa.org/resources/research-reports/2025/research-ai-bulletin/'
+    url = base + ('#abstract' if case == 'fragment' else '?edition=2&amp;lang=en' if case == 'query_order' else '')
+    label = '<img src="https://www.soa.org/cover.png" alt="Bulletin">' if case == 'image' else 'Bulletin'
+    anchor = f'<a href="{url}">{label}</a>'
+    content = f'<p>{anchor}</p>' * (2 if case == 'repeated' else 1)
+    source = f'<html><body><main><h1>Reports</h1>{content}</main></body></html>'.encode()
+    if case == 'fragment':
+        tracked_url = base + '?utm_source=mail#abstract'
+    elif case == 'query_order':
+        tracked_url = base + '?lang=en&amp;edition=2&amp;utm_source=mail'
+    else:
+        tracked_url = base + '?utm_source=mail'
+    tracked_anchor = f'<a href="{tracked_url}">{label}</a>'
+    tracked_content = f'<p>{anchor}</p><p>{tracked_anchor}</p>' if case == 'repeated' else f'<p>{tracked_anchor}</p>'
+    tracked = f'<html><body><main><h1>Reports</h1>{tracked_content}</main></body></html>'.encode()
+    scope, seed, profile, transport, _ = _round8_soa(tmp_path, monkeypatch, source, source)
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts']['unchanged'] == 1
+    transport.responses[seed] = (200, tracked, {'content-type': 'text/html'})
+    result = _historical_cli(scope, 'run-scope', *options)
+    assert result['acquisition_result']['status'] == 'succeeded'
+    manifest = _export_historical_cli(scope, result['job']['run_id'], tmp_path)
+    assert any(i['item_state'] == 'existing' and i['url'].startswith(base) for i in manifest['discovered_items'])
+    assert result['acquisition_result_v2']['counts']['unchanged'] == 1
+    assert manifest['status']['counts']['changed_items'] == 0
+    with closing(Storage(tmp_path / 'state.db')) as storage:
+        assert storage.get_crawl_run(result['job']['run_id']).pages_changed == 1
+    if case == 'fragment':
+        transport.responses[seed] = (200, tracked.replace(b'#abstract', b'#conclusion'), {'content-type': 'text/html'})
+        assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts']['updated'] == 1
+        transport.responses[seed] = (200, tracked, {'content-type': 'text/html'})
+        assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts']['updated'] == 1
+    changed = tracked.replace(b'Bulletin', b'Revised bulletin')
+    transport.responses[seed] = (200, changed, {'content-type': 'text/html'})
+    assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts']['updated'] == 1
+    changed_business = tracked.replace(b'edition=2', b'edition=3') if case == 'query_order' else tracked.replace(base.encode(), (base + 'other/').encode())
+    transport.responses[seed] = (200, changed_business, {'content-type': 'text/html'})
+    assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts']['updated'] == 1
+
+
+@pytest.mark.parametrize('order', ['alias_first', 'direct_first'])
+@pytest.mark.parametrize('two_required', [False, True])
+@pytest.mark.parametrize('page_limit', [None, 4])
+def test_scope_v2_alias_coverage_depends_on_approved_history(tmp_path, monkeypatch, order, two_required, page_limit):
+    from hashlib import sha256
+    from web_listening.blocks.monitor_scope_planner import compute_semantic_scope_fingerprint
+    samples = Path(__file__).parent / 'fixtures' / 'historical_baseline'
+    plan = replace(staged_workflow.load_monitor_scope_plan(samples / 'scope.yaml'), max_pages=5, max_depth=2)
+    scope = tmp_path / 'scope.yaml'; scope.write_text(render_yaml_text(plan), encoding='utf-8')
+    archive = json.loads((samples / 'archive-a.json').read_text()); archive['scope_fingerprint'] = compute_semantic_scope_fingerprint(plan)
+    seed = plan.seed_url; branch1 = seed + '?page=1'; branch2 = seed + '?page=2'; direct = seed + '?page=4'; alias = seed + ('?page=3' if order == 'alias_first' else '?page=5')
+    root = b'<html><body><main><a href="?page=1">Branch one</a><a href="?page=2">Branch two</a></main></body></html>'
+    def branch(title, target):
+        return f'<html><body><main><h1>{title}</h1><a href="{target}">Report</a></main></body></html>'.encode()
+    final = b'<html><body><main><h1>Target page</h1></main></body></html>'
+    direct_href = '?page=4'; alias_href = '?page=3' if order == 'alias_first' else '?page=5'
+    branch1_current = branch('Branch one', alias_href if order == 'alias_first' else direct_href)
+    branch2_current = branch('Branch two', direct_href if order == 'alias_first' else alias_href)
+    archived1 = branch1_current if two_required else branch('Branch one', direct_href)
+    archived2 = branch2_current if two_required else branch('Branch two', direct_href)
+    pages = [(seed, 'a.html', root), (branch1, 'branch1.html', archived1), (branch2, 'branch2.html', archived2), (direct, 'direct.html', final)]
+    if two_required:
+        pages.append((alias, 'alias.html', final))
+    archive['coverage']['expected_page_urls'] = [url for url, _, _ in pages]
+    archive['pages'] = []
+    for url, name, body in pages:
+        (tmp_path / name).write_bytes(body)
+        archive['pages'].append({'original_url': url, 'observed_at': '2026-11-10T14:30:00Z', 'path': name, 'sha256': sha256(body).hexdigest()})
+    archive_path = tmp_path / 'archive.json'; archive_path.write_text(json.dumps(archive), encoding='utf-8')
+    headers = {'content-type': 'text/html'}
+    transport = _Transport({'https://example.com/robots.txt': (404, b'', {}), seed: (200, root, headers), branch1: (200, branch1_current, headers), branch2: (200, branch2_current, headers), direct: (200, final, headers), alias: (301, b'', {'location': direct})})
+    profile = tmp_path / 'profile.yaml'; profile.write_text('profile_id: sealed-profile\n')
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db'); monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport, budget_limit=20))
+    _historical_cli(scope, 'import-historical-baseline', '--archive-path', str(archive_path))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    for turn in range(2):
+        transport.requests.clear()
+        run_options = options + (['--max-pages', str(page_limit)] if page_limit else [])
+        result = _historical_cli(scope, 'run-scope', *run_options)
+        assert result['acquisition_result']['status'] == 'succeeded'
+        assert result['acquisition_result_v2']['counts']['valid_snapshots'] == 4
+        assert direct in transport.requests
+        assert (alias in transport.requests) == (page_limit is None or order == 'alias_first')
+        incomplete = two_required or (page_limit == 4 and order == 'direct_first')
+        expected = 'unresolved' if incomplete else ('updated' if turn == 0 else 'unchanged')
+        assert result['acquisition_result_v2']['counts'][expected] == 1
+        assert result['acquisition_result_v2']['summary']['checked'] == (0 if incomplete else 1)
+
+@pytest.mark.parametrize('absolute', [False, True])
+def test_scope_v2_redirect_with_fixed_document_base(tmp_path, monkeypatch, absolute):
+    base = b'https://www.soa.org/resources/research-reports/2025/'
+    relative = b'research-ai-bulletin/'
+    href = base + relative if absolute else relative
+    source = b'<html><head><base href="' + base + b'"></head><body><main><h1>Research</h1><a href="' + href + b'">Research report</a></main></body></html>'
+    scope, seed, profile, transport, _ = _round8_soa(tmp_path, monkeypatch, source, source)
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    baseline = _historical_cli(scope, 'run-scope', *options)
+    assert baseline['acquisition_result_v2']['counts']['unchanged'] == 1
+    final = seed + 'index/'
+    transport.responses[seed] = (301, b'', {'location': final})
+    transport.responses[final] = (200, source, {'content-type': 'text/html'})
+    for _ in range(2):
+        result = _historical_cli(scope, 'run-scope', *options)
+        assert result['acquisition_result']['status'] == 'succeeded'
+        assert result['acquisition_result_v2']['counts']['unchanged'] == 1
+        manifest = _export_historical_cli(scope, result['job']['run_id'], tmp_path)
+        assert manifest['status']['counts']['changed_items'] == 0
+        assert any(i['url'] == (base + relative).decode() and i['item_state'] == 'existing' for i in manifest['discovered_items'])
+    changed = source.replace(href, base + b'new-report/' if absolute else b'new-report/')
+    transport.responses[final] = (200, changed, {'content-type': 'text/html'})
+    result = _historical_cli(scope, 'run-scope', *options)
+    assert result['acquisition_result_v2']['counts']['updated'] == 1
+    manifest = _export_historical_cli(scope, result['job']['run_id'], tmp_path)
+    assert any(i['url'] == (base + b'new-report/').decode() and i['item_state'] == 'new' for i in manifest['discovered_items'])
+
+
+@pytest.mark.parametrize('capture_alias', [False, True])
+def test_scope_v2_depth_skipped_page_later_captured_by_alias(tmp_path, monkeypatch, capture_alias):
+    from hashlib import sha256
+    from web_listening.blocks.monitor_scope_planner import compute_semantic_scope_fingerprint
+    samples = Path(__file__).parent / 'fixtures' / 'historical_baseline'
+    plan = replace(staged_workflow.load_monitor_scope_plan(samples / 'scope.yaml'), max_pages=5, max_depth=2)
+    scope = tmp_path / 'scope.yaml'; scope.write_text(render_yaml_text(plan), encoding='utf-8')
+    seed = plan.seed_url; branch = seed + '?page=1'; alias = seed + '?page=2'; target = seed + '?page=3'
+    root = b'<html><body><main><a href="?page=1">Branch</a></main></body></html>'
+    branch_body = b'<html><body><main><a href="?page=3">Target</a></main></body></html>'
+    target_body = b'<html><body><main><h1>Reports</h1></main></body></html>'
+    archive = json.loads((samples / 'archive-a.json').read_text()); archive['scope_fingerprint'] = compute_semantic_scope_fingerprint(plan)
+    pages = [(seed, 'a.html', root), (branch, 'branch.html', branch_body), (target, 'target.html', target_body)]
+    archive['coverage']['expected_page_urls'] = [url for url, _, _ in pages]; archive['pages'] = []
+    for url, name, body in pages:
+        (tmp_path / name).write_bytes(body)
+        archive['pages'].append({'original_url': url, 'observed_at': '2026-11-10T14:30:00Z', 'path': name, 'sha256': sha256(body).hexdigest()})
+    archive_path = tmp_path / 'archive.json'; archive_path.write_text(json.dumps(archive), encoding='utf-8')
+    headers = {'content-type': 'text/html'}
+    online_root = root.replace(b'</main>', b'<a href="?page=2">Shortcut</a></main>')
+    transport = _Transport({'https://example.com/robots.txt': (404, b'', {}), seed: (200, online_root, headers), branch: (200, branch_body, headers), alias: (301, b'', {'location': target}), target: (200, target_body, headers)})
+    profile = tmp_path / 'profile.yaml'; profile.write_text('profile_id: sealed-profile\n')
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db'); monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport, budget_limit=20))
+    _historical_cli(scope, 'import-historical-baseline', '--archive-path', str(archive_path))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    for expected in ['updated', 'unchanged']:
+        assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts'][expected] == 1
+    if not capture_alias:
+        transport.responses[seed] = (200, root, headers)
+    result = _historical_cli(scope, 'run-scope', *options, '--max-depth', '1')
+    assert result['acquisition_result']['status'] == 'succeeded'
+    assert result['acquisition_result_v2']['counts']['unchanged' if capture_alias else 'unresolved'] == 1
+
+
+@pytest.mark.parametrize('redirect', [False, True])
+def test_scope_v2_unsaved_pdf_digest_changes(tmp_path, monkeypatch, redirect):
+    import base64
+    from io import BytesIO
+    from pypdf import PdfWriter
+    url = 'https://www.soa.org/resources/research-reports/2025/report.pdf'
+    source = f'<html><body><main><h1>Reports</h1><a href="{url}">Report</a></main></body></html>'.encode()
+    scope, seed, profile, transport, _ = _round8_soa(tmp_path, monkeypatch, source, source)
+    def pdf(width):
+        writer = PdfWriter(); writer.add_blank_page(width=width, height=72)
+        buffer = BytesIO(); writer.write(buffer); return buffer.getvalue()
+    old, new = pdf(72), pdf(144)
+    transport.responses[url] = (200, old, {'content-type': 'application/pdf'})
+    def compile_gateway(*args, **kwargs):
+        gateway = _governed_gateway(transport, budget_limit=20, site_url=seed); execute = gateway.registry.execute
+        def execute_binary(request):
+            result = execute(request)
+            if result.content is None or result.content.media_type != 'application/pdf':
+                return result
+            body = transport.responses[str(result.final_url)][1]
+            return result.model_copy(update={'content': result.content.model_copy(update={'text': base64.b64encode(body).decode('ascii'), 'metadata': {'representation': 'base64', 'sha256_scope': 'decoded-bytes'}})})
+        gateway.registry.execute = execute_binary
+        return gateway
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', compile_gateway)
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    for body, expected in [(old, 'unchanged'), (old, 'unchanged'), (new, 'updated'), (new, 'unchanged'), (old, 'updated')]:
+        terminal = url.replace('report.pdf', 'edition-2.pdf' if body == new else 'edition-1.pdf') if redirect else url
+        if redirect:
+            transport.responses[url] = (301, b'', {'location': terminal})
+        transport.responses[terminal] = (200, body, {'content-type': 'application/pdf'})
+        result = _historical_cli(scope, 'run-scope', *options)
+        assert result['acquisition_result']['status'] == 'succeeded'
+        assert result['acquisition_result_v2']['counts'][expected] == 1
+        manifest = _export_historical_cli(scope, result['job']['run_id'], tmp_path)
+        item, = [i for i in manifest['discovered_items'] if i['url'] == url]
+        assert item['item_state'] == ('changed' if expected == 'updated' else 'existing')
+        assert not manifest['downloaded_assets']
+        with closing(Storage(tmp_path / 'state.db')) as storage:
+            assert storage.get_crawl_run(result['job']['run_id']).files_changed == 0
+
+
+@pytest.mark.parametrize('case', ['valid', 'missing_digest', 'wrong_encoding', 'quality_failure', 'wrong_terminal', 'legacy', 'wrong_run', 'bad_json'])
+def test_accepted_file_digest_requires_comparable_evidence(case):
+    from types import SimpleNamespace
+    from web_listening.blocks.tree_crawler import _accepted_file_digest
+    url = 'https://example.com/reports/report.pdf'
+    payload = {'result': {'state': 'succeeded', 'status_code': 200, 'final_url': url, 'content': {'sha256': 'a' * 64, 'metadata': {'representation': 'base64', 'sha256_scope': 'decoded-bytes'}}}}
+    if case == 'missing_digest': payload['result']['content']['sha256'] = None
+    if case == 'wrong_encoding': payload['result']['content']['metadata']['sha256_scope'] = 'encoded-bytes'
+    if case == 'wrong_terminal': payload['result']['final_url'] = url + '?edition=2'
+    attempt = SimpleNamespace(accepted=case != 'quality_failure', classification='accepted' if case != 'quality_failure' else 'failed_quality_gate', content_kind='document', authority_mode='legacy_compatibility' if case == 'legacy' else 'governed', scope_id=1, run_id=2 if case != 'wrong_run' else 3, final_url=url, canonical_json='{' if case == 'bad_json' else json.dumps(payload))
+    observation = SimpleNamespace(attempt_id='attempt', scope_id=1, run_id=2, download_url=url)
+    storage = SimpleNamespace(get_acquisition_attempt=lambda _: attempt)
+    assert _accepted_file_digest(storage, observation) == (('a' * 64, url) if case == 'valid' else None)
+
+
+@pytest.mark.parametrize('redirect', ['none', 'fixed', 'rotating'])
+@pytest.mark.parametrize('scenario', ['normal', 'failed_prior', 'delayed_job', 'first_change', 'remove_alias'])
+def test_ordinary_scope_unsaved_pdf_changes(tmp_path, monkeypatch, scenario, redirect):
+    import base64
+    from io import BytesIO
+    from pypdf import PdfWriter
+    seed = 'https://example.com/directory'; url = 'https://example.com/reports/report.pdf'
+    plan = replace(_scope_plan(seed_url=seed), max_files=1, max_depth=1)
+    plan = replace(plan, scope_fingerprint=compute_scope_fingerprint(seed_url=plan.seed_url, allowed_page_prefixes=plan.allowed_page_prefixes, allowed_file_prefixes=plan.allowed_file_prefixes, fetch_mode=plan.fetch_mode))
+    scope, profile = _write_authority(tmp_path, plan)
+    if (scenario in {'failed_prior', 'delayed_job', 'first_change'} and redirect != 'none') or (scenario == 'remove_alias' and redirect != 'fixed'): pytest.skip('covered by direct or fixed redirect control')
+    source = f'<html><body><main><h1>Reports</h1><a href="{url}">Report</a></main></body></html>'.encode()
+    def pdf(width):
+        writer = PdfWriter(); writer.add_blank_page(width=width, height=72)
+        buffer = BytesIO(); writer.write(buffer); return buffer.getvalue()
+    old, new = pdf(72), pdf(144)
+    transport = _Transport({'https://example.com/robots.txt': (404, b'', {}), seed: (200, source, {'content-type': 'text/html'}), url: (200, old, {'content-type': 'application/pdf'})})
+    if redirect != 'none':
+        target = url.replace('report.pdf', 'edition-1.pdf')
+        transport.responses[url] = (301, b'', {'location': target})
+        transport.responses[target] = (200, old, {'content-type': 'application/pdf'})
+    def compile_gateway(*args, **kwargs):
+        gateway = _governed_gateway(transport, budget_limit=20); execute = gateway.registry.execute
+        def execute_binary(request):
+            result = execute(request)
+            if result.content is None or result.content.media_type != 'application/pdf': return result
+            body = transport.responses[str(result.final_url)][1]
+            return result.model_copy(update={'content': result.content.model_copy(update={'text': base64.b64encode(body).decode('ascii'), 'metadata': {'representation': 'base64', 'sha256_scope': 'decoded-bytes'}})})
+        gateway.registry.execute = execute_binary
+        return gateway
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db'); monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', compile_gateway)
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    _historical_cli(scope, 'bootstrap-scope', *options)
+    if scenario == 'remove_alias':
+        first = _historical_cli(scope, 'run-scope', *options)
+        before = _export_historical_cli(scope, first['job']['run_id'], tmp_path)
+        transport.responses[seed] = (200, source.replace(f'<a href="{url}">Report</a>'.encode(), b''), {'content-type': 'text/html'})
+        result = _historical_cli(scope, 'run-scope', *options)
+        assert result['acquisition_result_v2']['counts']['updated'] == 1
+        after = _export_historical_cli(scope, result['job']['run_id'], tmp_path)
+        original, = [i for i in before['discovered_items'] if i['url'] == url]
+        removed, = after['discovered_items']
+        assert removed['url'] == url and removed['item_state'] == 'missing'
+        assert removed['item_id'] == original['item_id']
+        assert not after['downloaded_assets']
+        return
+    if scenario == 'delayed_job':
+        from web_listening.blocks import job_orchestration
+        original = job_orchestration.persist_job_result; captured = {}
+        def delay_job(**kwargs):
+            if kwargs.get('job_type') == 'scope.run' and kwargs.get('run_id') == 2:
+                transport.responses[url] = (200, new, {'content-type': 'application/pdf'})
+                captured['run'] = _historical_cli(scope, 'run-scope', *options)
+                captured['first'] = _export_historical_cli(scope, captured['run']['job']['run_id'], tmp_path)
+            return original(**kwargs)
+        monkeypatch.setattr(job_orchestration, 'persist_job_result', delay_job)
+        _historical_cli(scope, 'run-scope', *options)
+        replay = _export_historical_cli(scope, captured['run']['job']['run_id'], tmp_path)
+        assert captured['run']['acquisition_result_v2']['counts']['updated'] == 1
+        assert captured['first']['discovered_items'] == replay['discovered_items']
+        return
+    sequence = [(new, 'updated'), (new, 'unchanged')] if scenario == 'first_change' else [(old, 'unchanged'), (old, 'unchanged'), (new, 'updated'), (new, 'unchanged')]
+    for index, (body, expected) in enumerate(sequence):
+        if index == 2 and scenario == 'failed_prior':
+            transport.responses[url] = (403, b'', {'content-type': 'application/pdf'})
+            failed = _historical_cli(scope, 'run-scope', *options, code=1)
+            assert failed['acquisition_result_v2']['counts']['failed_evidence'] > 0
+        target = url.replace('report.pdf', 'edition-2.pdf' if redirect == 'rotating' and body == new else 'edition-1.pdf') if redirect != 'none' else url
+        if redirect != 'none': transport.responses[url] = (301, b'', {'location': target})
+        transport.responses[target] = (200, body, {'content-type': 'application/pdf'})
+        result = _historical_cli(scope, 'run-scope', *options)
+        assert result['acquisition_result_v2']['counts'][expected] == 1
+        manifest = _export_historical_cli(scope, result['job']['run_id'], tmp_path)
+        item, = [i for i in manifest['discovered_items'] if i['url'] == url]
+        assert item['item_state'] == ('changed' if expected == 'updated' else 'existing')
+        assert not manifest['downloaded_assets']
+        with closing(Storage(tmp_path / 'state.db')) as storage:
+            if redirect == 'none': assert storage.get_crawl_run(result['job']['run_id']).files_changed == 0
+
+
+def test_default_run_report_preserves_each_job_artifact(tmp_path, monkeypatch):
+    source = b'<html><body><main><h1>Reports</h1></main></body></html>'
+    scope, seed, profile, transport, _ = _round8_soa(tmp_path, monkeypatch, source, source)
+    monkeypatch.setattr(staged_workflow, 'build_run_report_path', lambda name: tmp_path / (name + '.md'))
+    options = ['--acquisition-profile-path', str(profile)]
+    first = _historical_cli(scope, 'run-scope', *options)
+    second = _historical_cli(scope, 'run-scope', *options)
+    client = TestClient(create_app())
+    paths = []
+    for result in (first, second):
+        job = client.get(f"/api/v1/jobs/{result['job']['job_id']}/payload").json()
+        path = Path(job['artifacts']['produced']['report_path']); paths.append(path)
+        assert f"Run ID: `{result['job']['run_id']}`" in path.read_text(encoding='utf-8')
+        assert job['acquisition_result_v2']['dispositions'][0]['artifact_id'] == f"scope-run-{result['job']['run_id']}:report"
+    assert paths[0] != paths[1]
+    explicit = tmp_path / 'explicit.md'
+    _historical_cli(scope, 'run-scope', *options, '--report-path', str(explicit))
+    last = _historical_cli(scope, 'run-scope', *options, '--report-path', str(explicit))
+    assert f"Run ID: `{last['job']['run_id']}`" in explicit.read_text(encoding='utf-8')
+
+
+@pytest.mark.parametrize('case', ['tracking', 'error'])
+def test_ordinary_scope_tracking_and_error_page(tmp_path, monkeypatch, case):
+    seed = 'https://example.com/directory'; url = 'https://example.com/resources/new-report/'
+    plan = replace(_scope_plan(seed_url=seed), max_depth=1, allowed_page_prefixes=['/directory'])
+    plan = replace(plan, scope_fingerprint=compute_scope_fingerprint(seed_url=plan.seed_url, allowed_page_prefixes=plan.allowed_page_prefixes, allowed_file_prefixes=plan.allowed_file_prefixes, fetch_mode=plan.fetch_mode))
+    scope, profile = _write_authority(tmp_path, plan)
+    source = f'<html><body><main><h1>Reports</h1><a href="{url}">Report</a></main></body></html>'.encode()
+    transport = _Transport({'https://example.com/robots.txt': (404, b'', {}), seed: (200, source, {'content-type': 'text/html'})})
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db'); monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport, budget_limit=20))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    _historical_cli(scope, 'bootstrap-scope', *options)
+    for _ in range(2): assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts']['unchanged'] == 1
+    if case == 'error':
+        transport.responses[seed] = (200, b'<html><head><title>503 - Service unavailable</title></head><body><h1>503 - Service unavailable</h1></body></html>', {'content-type': 'text/html'})
+        result = _historical_cli(scope, 'run-scope', *options)
+        assert result['acquisition_result_v2']['summary']['succeeded'] == 0
+        assert result['acquisition_result']['status'] == 'succeeded'
+        transport.responses[seed] = (200, source, {'content-type': 'text/html'})
+        assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['summary']['succeeded'] == 1
+    else:
+        transport.responses[seed] = (200, source.replace(url.encode(), (url + '?utm_source=mail').encode()), {'content-type': 'text/html'})
+        result = _historical_cli(scope, 'run-scope', *options)
+        assert result['acquisition_result_v2']['counts']['unchanged'] == 1
+        manifest = _export_historical_cli(scope, result['job']['run_id'], tmp_path)
+        assert [(i['url'], i['item_state']) for i in manifest['discovered_items']] == [(url, 'existing')]
+        transport.responses[seed] = (200, source.replace(url.encode(), (url + '?edition=2').encode()), {'content-type': 'text/html'})
+        assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts']['updated'] == 1
+
+
+def test_default_manifest_paths_preserve_run_identity(tmp_path, monkeypatch):
+    source = b'<html><body><main><h1>Reports</h1></main></body></html>'
+    scope, seed, profile, transport, _ = _round8_soa(tmp_path, monkeypatch, source, source)
+    for name, suffix in [('build_default_manifest_yaml_path', '.yaml'), ('build_default_manifest_report_path', '.md'), ('build_default_manifest_json_path', '.json')]:
+        monkeypatch.setattr(staged_workflow, name, lambda key, ext=suffix: tmp_path / (key + ext))
+    run_options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    results = [_historical_cli(scope, 'run-scope', *run_options) for _ in range(2)]
+    exports = [_historical_cli(scope, 'export-manifest', '--run-id', str(r['job']['run_id'])) for r in results]
+    client = TestClient(create_app())
+    artifacts = [client.get(f"/api/v1/jobs/{e['job']['job_id']}/payload").json()['artifacts']['produced'] for e in exports]
+    for key in ('yaml_path', 'report_path', 'manifest_json_path'):
+        assert artifacts[0][key] != artifacts[1][key]
+    for result, item in zip(results, artifacts):
+        assert json.loads(Path(item['manifest_json_path']).read_text(encoding='utf-8'))['run']['parent_run_id'] == str(result['job']['run_id'])
+    explicit = tmp_path / 'chosen.json'
+    for result in results:
+        _historical_cli(scope, 'export-manifest', '--run-id', str(result['job']['run_id']), '--manifest-json-path', str(explicit))
+    assert json.loads(explicit.read_text(encoding='utf-8'))['run']['parent_run_id'] == str(results[-1]['job']['run_id'])
+
+
+@pytest.mark.parametrize('scope_kind', ['ordinary', 'archive'])
+@pytest.mark.parametrize('order', ['alias_first', 'direct_first'])
+def test_ordinary_listed_pdf_and_alias_share_terminal(tmp_path, monkeypatch, order, scope_kind):
+    import base64
+    from io import BytesIO
+    from pypdf import PdfWriter
+    seed = 'https://example.com/directory'; alias = 'https://example.com/reports/alias.pdf'; target = 'https://example.com/reports/target.pdf'
+    if scope_kind == 'archive': alias = 'https://www.soa.org/resources/research-reports/2025/alias.pdf'; target = 'https://www.soa.org/resources/research-reports/2025/target.pdf'
+    plan = replace(_scope_plan(seed_url=seed), max_files=3, max_depth=1)
+    plan = replace(plan, scope_fingerprint=compute_scope_fingerprint(seed_url=plan.seed_url, allowed_page_prefixes=plan.allowed_page_prefixes, allowed_file_prefixes=plan.allowed_file_prefixes, fetch_mode=plan.fetch_mode))
+    scope, profile = _write_authority(tmp_path, plan)
+    urls = [alias, target] if order == 'alias_first' else [target, alias]
+    source = ('<html><body><main><h1>Reports</h1>' + ''.join(f'<a href="{u}">Report</a>' for u in urls) + '</main></body></html>').encode()
+    def pdf(width):
+        writer = PdfWriter(); writer.add_blank_page(width=width, height=72)
+        buffer = BytesIO(); writer.write(buffer); return buffer.getvalue()
+    old, new = pdf(72), pdf(144)
+    transport = _Transport({'https://example.com/robots.txt': (404, b'', {}), seed: (200, source, {'content-type': 'text/html'}), alias: (301, b'', {'location': target}), target: (200, old, {'content-type': 'application/pdf'})})
+    def compile_gateway(*args, **kwargs):
+        gateway = _governed_gateway(transport, budget_limit=20, site_url=seed); execute = gateway.registry.execute
+        def execute_binary(request):
+            result = execute(request)
+            if result.content is None or result.content.media_type != 'application/pdf': return result
+            body = transport.responses[str(result.final_url)][1]
+            return result.model_copy(update={'content': result.content.model_copy(update={'text': base64.b64encode(body).decode('ascii'), 'metadata': {'representation': 'base64', 'sha256_scope': 'decoded-bytes'}})})
+        gateway.registry.execute = execute_binary
+        return gateway
+    if scope_kind == 'archive':
+        scope, seed, profile, transport, _ = _round8_soa(tmp_path, monkeypatch, source, source)
+        transport.responses[alias] = (301, b'', {'location': target})
+        transport.responses[target] = (200, old, {'content-type': 'application/pdf'})
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db'); monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', compile_gateway)
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    if scope_kind == 'ordinary': _historical_cli(scope, 'bootstrap-scope', *options)
+    for body, expected in [(old, 'unchanged'), (old, 'unchanged'), (new, 'updated'), (new, 'unchanged')]:
+        transport.responses[target] = (200, body, {'content-type': 'application/pdf'})
+        result = _historical_cli(scope, 'run-scope', *options)
+        assert result['acquisition_result_v2']['counts'][expected] == 1
+        manifest = _export_historical_cli(scope, result['job']['run_id'], tmp_path)
+        items = {item['url']: item['item_state'] for item in manifest['discovered_items']}
+        assert set(items) == {alias, target}
+        assert items[alias] == ('changed' if expected == 'updated' else 'existing')
+        assert items[target] == ('changed' if expected == 'updated' else 'existing')
+        assert not manifest['downloaded_assets']
+
+
+@pytest.mark.parametrize('child', [False, True])
+def test_navigation_only_error_has_separate_failure_evidence(tmp_path, monkeypatch, child):
+    seed = 'https://example.com/'; target = seed + 'research'
+    plan = replace(_scope_plan(seed_url=seed), max_depth=1, allowed_page_prefixes=['/research'])
+    plan = replace(plan, scope_fingerprint=compute_scope_fingerprint(seed_url=plan.seed_url, allowed_page_prefixes=plan.allowed_page_prefixes, allowed_file_prefixes=plan.allowed_file_prefixes, fetch_mode=plan.fetch_mode))
+    scope, profile = _write_authority(tmp_path, plan)
+    link = b'<a href="/research">Research</a>'
+    source = b'<html><body><main><h1>Directory</h1>' + link + b'</main></body></html>'
+    transport = _Transport({seed + 'robots.txt': (404, b'', {}), seed: (200, source, {'content-type': 'text/html'}), target: (200, b'<html><body><main><h1>Research</h1></main></body></html>', {'content-type': 'text/html'})})
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db'); monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport, budget_limit=20))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    _historical_cli(scope, 'bootstrap-scope', *options)
+    error = b'<html><head><title>503 - Service unavailable</title></head><body><h1>503 - Service unavailable</h1>' + (link if child else b'') + b'</body></html>'
+    transport.responses[seed] = (200, error, {'content-type': 'text/html'})
+    result = _historical_cli(scope, 'run-scope', *options)
+    assert result['job']['run_id'] is not None and result['acquisition_result']['status'] == 'succeeded'
+    v2 = result['acquisition_result_v2']; assert v2['summary']['succeeded'] == 0
+    assert v2['counts']['valid_snapshots'] == int(child) and v2['counts']['failed_evidence'] >= 1
+    saved = TestClient(create_app()).get(f"/api/v1/jobs/{result['job']['job_id']}/payload").json()
+    assert saved['acquisition_result_v2'] == v2

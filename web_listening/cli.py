@@ -1949,7 +1949,7 @@ def run_scope(
             error_code="" if full_success else "acquisition.not_full_success",
             error_detail={} if full_success else {"counts": acquisition_result["counts"]},
             acquisition_result=acquisition_result,
-            acquisition_result_v2=aggregate_batch_result_v2(acquisition_result),
+            acquisition_result_v2=artifacts.acquisition_result_v2,
             **_http_budget_delivery(artifacts),
         )
     except HistoricalScopeMismatchError as exc:

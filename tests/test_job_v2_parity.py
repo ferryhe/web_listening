@@ -20,10 +20,11 @@ from web_listening.contracts import (
     AcquisitionBatchResultV2,
     acquisition_batch_result_from_initial_rejection,
     acquisition_batch_result_from_scope_run,
+    acquisition_batch_result_v2_from_scope_run,
     aggregate_batch_result_v2,
     build_acquisition_batch_result_v2,
 )
-from web_listening.models import Job
+from web_listening.models import CrawlRun, Job
 
 
 def test_job_delivery_payload_validates_v2():
@@ -119,12 +120,18 @@ def test_job_api_v2_field_exposed(scope_result):
         assert_v2(response.json(), v1)
 
 
-def test_run_scope_v2_projection_additive(scope_result, tmp_path, monkeypatch):
+def test_run_scope_v2_incomplete_run_is_not_a_success(scope_result, tmp_path, monkeypatch):
     scope_path = tmp_path / "scope.yaml"
     profile_path = tmp_path / "profile.yaml"
     scope_path.write_text("site_key: demo\n")
     profile_path.write_text("profile_id: demo\n")
     plan = SimpleNamespace(scope_id=None)
+    scope_result.status = "running"
+    scope_result.run_id = 9
+    v2 = acquisition_batch_result_v2_from_scope_run(
+        CrawlRun(id=scope_result.run_id, scope_id=5, status=scope_result.status, pages_seen=2),
+        site_key=scope_result.site_key, requested_url=scope_result.seed_url,
+    )
     monkeypatch.setattr(
         "web_listening.blocks.staged_workflow.prepare_scope_execution",
         lambda **kwargs: SimpleNamespace(plan=plan),
@@ -132,25 +139,22 @@ def test_run_scope_v2_projection_additive(scope_result, tmp_path, monkeypatch):
     monkeypatch.setattr(
         "web_listening.blocks.staged_workflow.run_scope",
         lambda **kwargs: SimpleNamespace(
-            plan=plan, result=scope_result, report_path=tmp_path / "report.md"
+            plan=plan, result=scope_result, report_path=tmp_path / "report.md",
+            acquisition_result_v2=v2,
         ),
     )
     args = ["run-scope", "--scope-path", str(scope_path),
             "--acquisition-profile-path", str(profile_path), "--json"]
-    payloads = []
-    for _ in range(2):
-        result = CliRunner().invoke(app, args)
-        assert result.exit_code == 0, result.output
-        payload = json.loads(result.stdout)
-        v1 = acquisition_batch_result_from_scope_run(scope_result)
-        assert_v2(payload, v1)
-        saved = load_job_delivery_payload_or_raise(
-            db_path=settings.db_path, job_id=payload["job"]["job_id"]
-        )
-        assert_v2(saved, v1)
-        assert saved["acquisition_result_v2"] == payload["acquisition_result_v2"]
-        payloads.append(payload)
-    assert payloads[0]["acquisition_result_v2"] == payloads[1]["acquisition_result_v2"]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    assert payload["acquisition_result"] == acquisition_batch_result_from_scope_run(scope_result)
+    outcome = payload["acquisition_result_v2"]
+    assert outcome["run_id"] == "scope-run-9"
+    assert outcome["counts"]["unresolved"] == 1
+    assert outcome["counts"]["valid_snapshots"] == 2
+    assert outcome["summary"] == {"checked": 0, "succeeded": 0, "failed": 0}
+    assert "artifact_id" not in outcome["dispositions"][0]
 
 
 def test_job_storage_roundtrip_v2(scope_result):

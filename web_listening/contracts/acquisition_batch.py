@@ -480,15 +480,21 @@ def acquisition_batch_result_v2_from_scope_run(
     classification: str | None = None,
     page_failures: int = 0,
     file_failures: int = 0,
+    audit_only_pages: int = 0,
+    unobserved_failures: int = 0,
+    coverage_complete: bool = True,
+    link_changes: bool = False,
+    page_changes: int | None = None,
+    file_changes: int | None = None,
 ) -> dict:
     """Project a CrawlRun's persisted counters and explicit terminal classification.
 
     A successful empty run is failed evidence, not unchanged or in-flight. Artifact
     identity must come from the caller's real run artifact, never a discovered URL.
     """
-    seen = run.pages_seen + run.files_seen
-    changes = run.pages_changed + run.files_changed
-    failures = page_failures + file_failures
+    seen = run.pages_seen - audit_only_pages + run.files_seen
+    changes = (run.pages_changed if page_changes is None else page_changes) + (run.files_changed if file_changes is None else file_changes)
+    failures = page_failures + file_failures + unobserved_failures
     if run.status in {"queued", "running", "cancelled"}:
         disposition, reason = "unresolved", f"scope.{run.status}"
     elif classification in _BLOCKED_CLASSIFICATIONS:
@@ -497,12 +503,16 @@ def acquisition_batch_result_v2_from_scope_run(
         disposition, reason = "failed", (
             f"capture.{classification}" if classification else "scope.run_failed"
         )
-    elif changes > 0:
-        disposition, reason = "updated", "scope.changed"
-    elif seen > 0:
-        disposition, reason = "unchanged", "scope.unchanged"
-    else:
+    elif seen == 0:
         disposition, reason = "failed", "scope.no_observations"
+    elif audit_only_pages:
+        disposition, reason = "failed", "scope.non_comparable_observations"
+    elif not coverage_complete:
+        disposition, reason = "unresolved", "scope.incomplete_coverage"
+    elif changes > 0 or link_changes:
+        disposition, reason = "updated", "scope.changed"
+    else:
+        disposition, reason = "unchanged", "scope.unchanged"
     return build_acquisition_batch_result_v2(
         [
             AcquisitionDispositionV2(
@@ -519,7 +529,9 @@ def acquisition_batch_result_v2_from_scope_run(
         run_id=f"scope-run-{run.id}",
         authoritative_status=run.status,
         valid_snapshots=seen,
-        failed_evidence=max(failures, int(disposition in {"blocked", "failed"})),
+        failed_evidence=max(
+            failures + audit_only_pages, int(disposition in {"blocked", "failed"})
+        ),
     )
 
 

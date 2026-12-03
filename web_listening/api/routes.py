@@ -993,6 +993,7 @@ def run_monitor_scope(scope_id: int, body: RunScopeRequest):
                 "http_budget": getattr(artifacts, "http_budget", None),
                 "scope_id": artifacts.result.scope_id or scope_id,
                 "run_id": artifacts.result.run_id,
+                "acquisition_result_v2": getattr(artifacts, "acquisition_result_v2", None),
                 "produced_artifacts": {
                     "scope_path": str(prepared.scope_path),
                     "report_path": str(artifacts.report_path),

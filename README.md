@@ -327,6 +327,39 @@ The versioned durable `agentic_runs`, `agentic_tasks`, and `agentic_observations
 
 `AgenticRunResult.to_acquisition_batch_result()` is the read-only projection of the Agentic ledger. The supported governed `run-scope --json` path also includes the same strict result in its existing persisted `job_delivery.v1` record. A rejected initial governed seed or a later page/file acquisition failure persists the job as failed, emits the canonical counts and disposition, and exits nonzero; only a fully successful requested site keeps the completed job and zero exit. Arbitrary runtime and rollback-required authority failures remain their existing generic or governed command errors rather than being mislabeled as site acquisition results. This result is directly consumable by a later manifest producer but is not itself the Issue #54 exporter, a second source of truth, a new batch command, or new network authority. Legacy `check` stays disabled for direct reads; direct browser target reads remain disabled in formal scope execution, with the separate one-off exploration command documented below.
 
+`run-scope --json` also delivers `acquisition_result_v2` from the saved run's page and file observations and change counters. The same result is available at `GET /api/v1/jobs/{job_id}/payload`. Use `job.finished_at` in your reporting time zone for the day or week, `dispositions[].site_key` for the site, and the numeric `job.run_id` with `export-manifest --run-id` for that run's links. `summary.checked` includes terminal failures and `summary.succeeded` counts `updated` plus `unchanged`. A run with zero usable snapshots or an acquisition quality failure has zero successes. Incomplete runs and unconfirmed pagination coverage can have snapshots and still be `unresolved`. A robots rejection uses the governed access error envelope. The v1 result and command exit behavior remain compatible. Aggregating v1 alone still leaves a legacy success `unresolved` because it supplies no change evidence. For archive-backed comparisons, older runs without persisted v2 completion and coverage evidence are not treated as complete baselines.
+
+This excerpt is from a local CLI replay of the SOA historical fixtures using separate CLI processes and an offline fixture gateway. Run 3 also returned `unchanged`. Run 4 returned `updated`, and its exported manifest listed the life underwriting report link as `new`.
+
+```json
+{
+  "job": {"run_id": 2, "finished_at": "2026-12-03T14:01:10.505151+00:00"},
+  "acquisition_result_v2": {
+    "schema_version": "acquisition-batch-result.v2",
+    "run_id": "scope-run-2",
+    "authoritative_status": "completed",
+    "status": "succeeded",
+    "full_success": true,
+    "counts": {
+      "requested": 1, "updated": 0, "unchanged": 1, "blocked": 0,
+      "failed": 0, "unresolved": 0, "valid_snapshots": 1,
+      "failed_evidence": 0, "succeeded": 1
+    },
+    "dispositions": [
+      {
+        "task_id": "soa",
+        "site_key": "soa",
+        "requested_url": "https://www.soa.org/research/topics/artificial-intelligence-res-report-list/",
+        "disposition": "unchanged",
+        "reason": "scope.unchanged",
+        "artifact_id": "scope-run-2:report"
+      }
+    ],
+    "summary": {"checked": 1, "succeeded": 1, "failed": 0}
+  }
+}
+```
+
 ## Install
 
 Python 3.12.x is required. Create a fresh environment with an approved 3.12 interpreter.

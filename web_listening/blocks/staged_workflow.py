@@ -27,6 +27,7 @@ from web_listening.blocks.document_manifest import (
     build_web_listening_manifest_v1,
     scope_run_has_link_changes,
     scope_run_archive_page_changes,
+    scope_run_ordinary_page_changes,
     scope_run_archive_file_changes,
 )
 from web_listening.blocks.document_manifest import (
@@ -1457,6 +1458,7 @@ def _run_prepared_scope(
         )
         comparison_scope = crawl.scope.model_copy(update={"max_depth": _first_defined(plan.max_depth, crawl.scope.max_depth)})
         archive_page_changes = scope_run_archive_page_changes(storage, comparison_scope, crawl.run) if archive_backed else None
+        ordinary_page_changes = scope_run_ordinary_page_changes(storage, comparison_scope, crawl.run) if not archive_backed else None
         archive_files = scope_run_archive_file_changes(storage, comparison_scope, crawl.run) if archive_backed else None
         ordinary_file_changes = 0
         if not archive_backed:
@@ -1478,7 +1480,9 @@ def _run_prepared_scope(
             file_failures=result.file_failures,
             audit_only_pages=crawl.audit_only_pages,
             unobserved_failures=getattr(crawl, "unobserved_failures", 0),
-            page_changes=(archive_page_changes + len(crawl.missing_pages) if archive_page_changes is not None else crawl.run.pages_changed - crawl.tracking_only_pages),
+            page_changes=(archive_page_changes + len(crawl.missing_pages) if archive_page_changes is not None else
+                          ordinary_page_changes + len(crawl.missing_pages) if ordinary_page_changes is not None else
+                          crawl.run.pages_changed - crawl.tracking_only_pages),
             file_changes=(len(archive_files.new) + len(archive_files.changed) + len(archive_files.missing) if archive_files is not None else ordinary_file_changes),
             coverage_complete=(not result.notes and not crawl.pages_queued
                                and not crawl.page_coverage_incomplete and not crawl.file_coverage_incomplete),

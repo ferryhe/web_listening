@@ -6647,6 +6647,7 @@ def test_ordinary_scope_unsaved_pdf_changes(tmp_path, monkeypatch, scenario, red
         manifest = _export_historical_cli(scope, result['job']['run_id'], tmp_path)
         item, = [i for i in manifest['discovered_items'] if i['url'] == url]
         assert item['item_state'] == ('changed' if expected == 'updated' else 'existing')
+        assert manifest['status']['counts']['changed_items'] == (expected == 'updated')
         assert not manifest['downloaded_assets']
         with closing(Storage(tmp_path / 'state.db')) as storage:
             if redirect == 'none': assert storage.get_crawl_run(result['job']['run_id']).files_changed == 0
@@ -6767,6 +6768,7 @@ def test_ordinary_listed_pdf_and_alias_share_terminal(tmp_path, monkeypatch, ord
         assert set(items) == {alias, target}
         assert items[alias] == ('changed' if expected == 'updated' else 'existing')
         assert items[target] == ('changed' if expected == 'updated' else 'existing')
+        if scope_kind == 'ordinary': assert manifest['status']['counts']['changed_items'] == (expected == 'updated')
         assert not manifest['downloaded_assets']
 
 
@@ -6791,3 +6793,49 @@ def test_navigation_only_error_has_separate_failure_evidence(tmp_path, monkeypat
     assert v2['counts']['valid_snapshots'] == int(child) and v2['counts']['failed_evidence'] >= 1
     saved = TestClient(create_app()).get(f"/api/v1/jobs/{result['job']['job_id']}/payload").json()
     assert saved['acquisition_result_v2'] == v2
+
+
+def _ordinary_review_fixture(tmp_path, monkeypatch, source, extra=None):
+    seed = 'https://example.com/directory'
+    plan = replace(_scope_plan(seed_url=seed, max_pages=2), max_depth=1, allowed_page_prefixes=['/directory'])
+    plan = replace(plan, scope_fingerprint=compute_scope_fingerprint(seed_url=plan.seed_url, allowed_page_prefixes=plan.allowed_page_prefixes, allowed_file_prefixes=plan.allowed_file_prefixes, fetch_mode=plan.fetch_mode))
+    scope, profile = _write_authority(tmp_path, plan)
+    responses = {'https://example.com/robots.txt': (404, b'', {}), seed: (200, source, {'content-type': 'text/html'})}
+    responses.update(extra or {})
+    transport = _Transport(responses)
+    monkeypatch.setattr(staged_workflow.settings, 'db_path', tmp_path / 'state.db'); monkeypatch.setattr(staged_workflow.settings, 'data_dir', tmp_path)
+    monkeypatch.setattr(staged_workflow, '_compile_acquisition_gateway', lambda *a, **k: _governed_gateway(transport, budget_limit=20))
+    options = ['--acquisition-profile-path', str(profile), '--report-path', str(tmp_path / 'run.md')]
+    _historical_cli(scope, 'bootstrap-scope', *options)
+    return scope, seed, transport, options
+
+
+def test_remote_ordinary_restored_table_href_is_updated(tmp_path, monkeypatch):
+    url = 'https://example.com/reports/study'
+    source = f'<html><body><table><tr><td><a href="{url}">Study</a></td></tr></table></body></html>'.encode()
+    scope, seed, transport, options = _ordinary_review_fixture(tmp_path, monkeypatch, source)
+    assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts']['unchanged'] == 1
+    transport.responses[seed] = (200, source.replace(f' href="{url}"'.encode(), b''), {'content-type': 'text/html'})
+    assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts']['updated'] == 1
+    transport.responses[seed] = (200, source, {'content-type': 'text/html'})
+    restored = _historical_cli(scope, 'run-scope', *options)
+    assert restored['acquisition_result_v2']['counts']['updated'] == 1
+    manifest = _export_historical_cli(scope, restored['job']['run_id'], tmp_path)
+    assert any(i['url'] == url and i['item_state'] == 'existing' for i in manifest['discovered_items'])
+    assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts']['unchanged'] == 1
+
+
+@pytest.mark.parametrize('revert', [False, True])
+def test_remote_ordinary_partial_page_does_not_consume_change(tmp_path, monkeypatch, revert):
+    child = 'https://example.com/directory/next'
+    source = b'<html><body><main><h1>Old research</h1><a href="/directory/next">Next</a></main></body></html>'
+    page = b'<html><body><main><h1>Second page</h1></main></body></html>'
+    scope, seed, transport, options = _ordinary_review_fixture(tmp_path, monkeypatch, source, {child: (200, page, {'content-type': 'text/html'})})
+    assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts']['unchanged'] == 1
+    transport.responses[seed] = (200, source.replace(b'Old research', b'New research'), {'content-type': 'text/html'})
+    partial = _historical_cli(scope, 'run-scope', *options, '--max-pages', '1')
+    assert partial['acquisition_result_v2']['counts']['unresolved'] == 1
+    if revert: transport.responses[seed] = (200, source, {'content-type': 'text/html'})
+    complete = _historical_cli(scope, 'run-scope', *options)
+    assert complete['acquisition_result_v2']['counts']['unchanged' if revert else 'updated'] == 1
+    assert _historical_cli(scope, 'run-scope', *options)['acquisition_result_v2']['counts']['unchanged'] == 1

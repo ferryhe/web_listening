@@ -372,6 +372,7 @@ def _execute_deferred_job(
         stage_message="Job completed successfully.",
         artifact_summary=result.get("artifact_summary")
         or _summarize_artifacts(artifacts),
+        **({"acquisition_result_v2": result["acquisition_result_v2"]} if result.get("acquisition_result_v2") is not None else {}),
         **({"http_budget": result["http_budget"]} if result.get("http_budget") is not None else {}),
     )
 

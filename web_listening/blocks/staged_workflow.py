@@ -25,6 +25,10 @@ from web_listening.blocks.acquisition_gateway import (
 from web_listening.blocks.document_manifest import (
     build_scope_document_manifest,
     build_web_listening_manifest_v1,
+    scope_run_has_link_changes,
+    scope_run_archive_page_changes,
+    scope_run_ordinary_page_changes,
+    scope_run_archive_file_changes,
 )
 from web_listening.blocks.document_manifest import (
     render_markdown as render_manifest_markdown,
@@ -92,7 +96,7 @@ from web_listening.blocks.tree_bootstrap_workflow import (
     render_markdown as render_bootstrap_run_markdown,
 )
 from web_listening.blocks.tree_bootstrap_workflow import run_bootstrap
-from web_listening.blocks.tree_crawler import CommittedTreeRunError, TreeCrawler
+from web_listening.blocks.tree_crawler import CommittedTreeRunError, TreeCrawler, scope_run_file_digest_changes, canonicalize_tracked_url
 from web_listening.blocks.tree_run_workflow import (
     RunResult,
     build_default_report_path as build_run_report_path,
@@ -101,6 +105,9 @@ from web_listening.blocks.tree_run_workflow import (
     render_markdown as render_run_markdown,
 )
 from web_listening.config import settings
+from web_listening.contracts.acquisition_batch import (
+    acquisition_batch_result_v2_from_scope_run,
+)
 from web_listening.models import CrawlScope, Job
 from web_listening.tree_defaults import PRODUCTION_TREE_LIMITS
 from web_listening.tree_targets import TreeTarget
@@ -998,6 +1005,7 @@ class ScopeRunArtifacts:
     plan: Any
     result: RunResult
     report_path: Path
+    acquisition_result_v2: dict
     archive_backed: bool = False
     http_budget: dict | None = None
     _http_budget_operation: HttpBudgetOperation | None = None
@@ -1418,6 +1426,8 @@ def _run_prepared_scope(
             "acquisition_gateway": acquisition_gateway,
             "initial_outcome": prepared.admitted_seed,
             "execution_seed_url": prepared.execution_seed_url,
+            "approved_max_depth": _first_defined(plan.max_depth, stored_scope.max_depth),
+            "approved_max_files": _first_defined(plan.max_files, stored_scope.max_files),
         }
         with TreeCrawler(**tree_kwargs) as tree:
             crawl = tree.run_scope(
@@ -1445,6 +1455,38 @@ def _run_prepared_scope(
             page_failures=len(crawl.page_failures),
             file_failures=len(crawl.file_failures),
             notes=getattr(crawl, "archive_coverage_note", ""),
+        )
+        comparison_scope = crawl.scope.model_copy(update={"max_depth": _first_defined(plan.max_depth, crawl.scope.max_depth)})
+        archive_page_changes = scope_run_archive_page_changes(storage, comparison_scope, crawl.run) if archive_backed else None
+        ordinary_page_changes = scope_run_ordinary_page_changes(storage, comparison_scope, crawl.run) if not archive_backed else None
+        archive_files = scope_run_archive_file_changes(storage, comparison_scope, crawl.run) if archive_backed else None
+        ordinary_file_changes = 0
+        if not archive_backed:
+            v1_file_changes = set(crawl.new_files) | set(crawl.changed_files) | set(crawl.missing_files)
+            redirect_targets = set()
+            if v1_file_changes:
+                for observation in storage.list_file_observations(crawl.scope.id):
+                    attempt = storage.get_acquisition_attempt(observation.attempt_id) if observation.attempt_id else None
+                    if attempt and attempt.accepted and attempt.final_url and attempt.final_url != attempt.requested_url:
+                        redirect_targets.add(canonicalize_tracked_url(attempt.final_url))
+            ordinary_file_changes = len(v1_file_changes - redirect_targets)
+            ordinary_file_changes = max(ordinary_file_changes, len(scope_run_file_digest_changes(storage, comparison_scope, crawl.run)))
+        acquisition_result_v2 = acquisition_batch_result_v2_from_scope_run(
+            crawl.run,
+            site_key=result.site_key,
+            requested_url=result.seed_url,
+            artifact_id=f"scope-run-{result.run_id}:report",
+            page_failures=result.page_failures,
+            file_failures=result.file_failures,
+            audit_only_pages=crawl.audit_only_pages,
+            unobserved_failures=getattr(crawl, "unobserved_failures", 0),
+            page_changes=(archive_page_changes + len(crawl.missing_pages) if archive_page_changes is not None else
+                          ordinary_page_changes + len(crawl.missing_pages) if ordinary_page_changes is not None else
+                          crawl.run.pages_changed - crawl.tracking_only_pages),
+            file_changes=(len(archive_files.new) + len(archive_files.changed) + len(archive_files.missing) if archive_files is not None else ordinary_file_changes),
+            coverage_complete=(not result.notes and not crawl.pages_queued
+                               and not crawl.page_coverage_incomplete and not crawl.file_coverage_incomplete),
+            link_changes=scope_run_has_link_changes(storage, comparison_scope, crawl.run, archive_backed),
         )
     except CommittedTreeRunError as exc:
         raise ArchiveRunDeliveryError(
@@ -1475,7 +1517,7 @@ def _run_prepared_scope(
         resolved_report_path = (
             Path(report_path)
             if report_path
-            else build_run_report_path(f"scope_{plan.site_key}")
+            else build_run_report_path(f"scope_{plan.site_key}_run_{result.run_id}")
         )
         resolved_report_path.parent.mkdir(parents=True, exist_ok=True)
         resolved_report_path.write_text(
@@ -1494,7 +1536,8 @@ def _run_prepared_scope(
             raise error from exc
         raise
     return ScopeRunArtifacts(
-        plan=plan, result=result, report_path=resolved_report_path, archive_backed=archive_backed,
+        plan=plan, result=result, report_path=resolved_report_path,
+        acquisition_result_v2=acquisition_result_v2, archive_backed=archive_backed,
     )
 
 
@@ -1587,9 +1630,9 @@ def _export_manifest(
             **({"http_budget": http_budget} if http_budget is not None else {}),
             expected_scope_id=expected_scope_id,
         )
-        manifest_key = (
-            f"{manifest.site_key}-{http_budget.operation_id}" if http_budget is not None else manifest.site_key
-        )
+        manifest_key = f"{manifest.site_key}_run_{manifest.run_id}"
+        if http_budget is not None:
+            manifest_key = f"{manifest_key}-{http_budget.operation_id}"
         resolved_yaml_path = (
             Path(yaml_path) if yaml_path else build_default_manifest_yaml_path(manifest_key)
         )

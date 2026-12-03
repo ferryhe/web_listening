@@ -600,9 +600,10 @@ def build_tracking_report(
         ]
         comparable_parents = {(snapshot.run_id, snapshot.page_id) for snapshot in comparable_snapshots}
         current = [snapshot for snapshot in comparable_snapshots if snapshot.run_id == resolved_run_id]
-        coverage_note = archive_pagination_note(current)
+        coverage_note = archive_pagination_note(storage, scope, current)
         prior = [snapshot for snapshot in comparable_snapshots if snapshot.run_id < resolved_run_id]
-        absence_basis = archive_absence_basis(scope, current, prior, archived_pages)
+        comparison_scope = scope.model_copy(update={"max_depth": plan.max_depth if plan.max_depth is not None else scope.max_depth})
+        absence_basis = archive_absence_basis(storage, comparison_scope, current, prior, archived_pages)
         archive_changes = archive_file_changes(storage, scope, current, prior, absence_basis)
         observed_documents = {}
         for observation in storage.list_file_observations(scope.id, run_id=resolved_run_id):

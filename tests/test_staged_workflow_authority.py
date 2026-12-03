@@ -16,7 +16,7 @@ import tools.export_scope_document_manifest as export_scope_document_manifest_to
 import tools.plan_monitor_scope as plan_monitor_scope_tool
 import tools.run_site_tree as run_site_tree_tool
 from web_listening.config import settings
-from web_listening.models import CrawlScope
+from web_listening.models import CrawlRun, CrawlScope
 from web_listening.blocks.acquisition_gateway import AcquisitionOutcome
 from web_listening.blocks.crawler import FetchResult
 from web_listening.blocks.monitor_scope_planner import MonitorScopePlan
@@ -188,6 +188,9 @@ def test_staged_run_scope_provides_document_processor_when_downloading(monkeypat
         def __init__(self, db_path):
             captured["db_path"] = db_path
 
+        def list_jobs(self, **kwargs):
+            return []
+
         def close(self):
             captured["storage_closed"] = True
 
@@ -214,8 +217,8 @@ def test_staged_run_scope_provides_document_processor_when_downloading(monkeypat
         def run_scope(self, scoped_run, institution, download_files):
             captured["download_files"] = download_files
             return SimpleNamespace(
-                scope=SimpleNamespace(id=stored_scope.id),
-                run=SimpleNamespace(id=11, status="completed"),
+                scope=scoped_run,
+                run=CrawlRun(id=11, scope_id=stored_scope.id, status="completed", pages_seen=1, files_seen=1),
                 pages=[1],
                 files=[1],
                 new_pages=[],
@@ -226,12 +229,18 @@ def test_staged_run_scope_provides_document_processor_when_downloading(monkeypat
                 missing_files=[],
                 page_failures=[],
                 file_failures=[],
+                audit_only_pages=0,
+                pages_queued=False,
+                page_coverage_incomplete=False,
+                file_coverage_incomplete=False,
+                tracking_only_pages=0,
             )
 
     monkeypatch.setattr(staged_workflow, "load_monitor_scope_plan", lambda _: plan)
     monkeypatch.setattr(staged_workflow, "Storage", FakeStorage)
     monkeypatch.setattr(staged_workflow, "DocumentProcessor", FakeDocumentProcessor)
     monkeypatch.setattr(staged_workflow, "TreeCrawler", FakeTreeCrawler)
+    monkeypatch.setattr(staged_workflow, "scope_run_has_link_changes", lambda *args: False)
     monkeypatch.setattr(
         staged_workflow,
         "find_scope_for_plan",
@@ -534,6 +543,9 @@ def test_staged_run_scope_preserves_zero_limit_overrides(monkeypatch, tmp_path):
         def __init__(self, db_path):
             captured["db_path"] = db_path
 
+        def list_jobs(self, **kwargs):
+            return []
+
         def close(self):
             captured["storage_closed"] = True
 
@@ -551,8 +563,8 @@ def test_staged_run_scope_preserves_zero_limit_overrides(monkeypatch, tmp_path):
         def run_scope(self, scoped_run, institution, download_files):
             captured["scoped_run"] = scoped_run
             return SimpleNamespace(
-                scope=SimpleNamespace(id=stored_scope.id),
-                run=SimpleNamespace(id=11, status="completed"),
+                scope=scoped_run,
+                run=CrawlRun(id=11, scope_id=stored_scope.id, status="completed"),
                 pages=[1],
                 files=[1],
                 new_pages=[],
@@ -563,11 +575,17 @@ def test_staged_run_scope_preserves_zero_limit_overrides(monkeypatch, tmp_path):
                 missing_files=[],
                 page_failures=[],
                 file_failures=[],
+                audit_only_pages=0,
+                pages_queued=False,
+                page_coverage_incomplete=False,
+                file_coverage_incomplete=False,
+                tracking_only_pages=0,
             )
 
     monkeypatch.setattr(staged_workflow, "load_monitor_scope_plan", lambda _: plan)
     monkeypatch.setattr(staged_workflow, "Storage", FakeStorage)
     monkeypatch.setattr(staged_workflow, "TreeCrawler", FakeTreeCrawler)
+    monkeypatch.setattr(staged_workflow, "scope_run_has_link_changes", lambda *args: False)
     monkeypatch.setattr(
         staged_workflow,
         "find_scope_for_plan",

@@ -393,6 +393,7 @@ def web_listening_run_scope(
             job_type="scope.run",
             scope_id=artifacts.result.scope_id or artifacts.plan.scope_id,
             run_id=artifacts.result.run_id,
+            acquisition_result_v2=getattr(artifacts, "acquisition_result_v2", None),
             produced_artifacts={
                 "scope_path": str(scope_path),
                 "acquisition_profile_path": str(acquisition_profile_path),

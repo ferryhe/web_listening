@@ -9,7 +9,7 @@ import os
 import re
 from pathlib import Path
 from importlib import metadata
-from urllib.parse import SplitResult, urlsplit
+from urllib.parse import SplitResult, urlsplit, urlunsplit, unquote_plus
 
 from web_listening.blocks.acquisition_evidence import (
     load_acquisition_evidence,
@@ -18,6 +18,7 @@ from web_listening.blocks.acquisition_evidence import (
 from web_listening.blocks.acquisition_gateway import redact_persisted_value
 from web_listening.blocks.diff import (
     compute_diff,
+    compute_hash,
     extract_page_links,
     find_document_links,
 )
@@ -33,11 +34,21 @@ from web_listening.blocks.section_discovery import render_yaml
 from web_listening.blocks.storage import Storage
 from web_listening.blocks.tree_crawler import (
     archive_absence_basis,
+    archive_comparison_run_ids,
+    _captured_directory_urls,
+    align_archive_pages,
+    archive_file_changes,
     archive_pagination_note,
     canonicalize_tracked_url,
     directory_file_url,
     file_observation_document,
+    sanitize_request_url,
+    _TRACKING_QUERY_KEYS,
+    _TRACKING_QUERY_PREFIXES,
+    scope_run_file_digest_changes,
     is_comparable_archive_snapshot,
+    complete_archive_history,
+    _tracking_neutral_compare_text,
 )
 from web_listening.config import settings
 from web_listening.models import (
@@ -276,12 +287,27 @@ def _add_historical_snapshot_comparison(
 
 
 def _link_identity(url: str, archive_backed: bool) -> str:
-    return (canonicalize_tracked_url(url) or url) if archive_backed else url
+    if archive_backed:
+        return canonicalize_tracked_url(url) or url
+    try:
+        original = urlsplit(url)
+        normalized = urlsplit(sanitize_request_url(url))
+        return urlunsplit(normalized._replace(fragment=original.fragment)) if normalized.netloc else url
+    except ValueError:
+        return url
 
 
 def _links_by_identity(snapshot: PageSnapshot, archive_backed: bool) -> dict[str, str]:
     if not archive_backed:
-        return {url: url for url in snapshot.links}
+        result = {}
+        for url in snapshot.links:
+            parts = urlsplit(url)
+            fields = [field for field in parts.query.split("&") if field and not (
+                unquote_plus(field.partition("=")[0]).lower() in _TRACKING_QUERY_KEYS
+                or unquote_plus(field.partition("=")[0]).lower().startswith(_TRACKING_QUERY_PREFIXES)
+            )]
+            result[_link_identity(url, False)] = urlunsplit(parts._replace(query="&".join(fields)))
+        return result
     documents = set(find_document_links(snapshot.links))
     result: dict[str, str] = {}
     for url in sorted(snapshot.links):
@@ -291,9 +317,113 @@ def _links_by_identity(snapshot: PageSnapshot, archive_backed: bool) -> dict[str
     return result
 
 
+def _link_changes(snapshots, history, absence_basis, archive_backed):
+    prior_links = {_link_identity(url, archive_backed) for snapshot in history for url in snapshot.links}
+    current_links = {identity for snapshot in snapshots for identity in _links_by_identity(snapshot, archive_backed)}
+    missing = {
+        identity for snapshot in snapshots
+        if (prior := absence_basis.get(snapshot.page_id)) is not None
+        for identity in _links_by_identity(prior, archive_backed)
+        if identity not in current_links
+    }
+    return current_links - prior_links if history else set(), missing
+
+
+def scope_run_ordinary_page_basis(storage, scope, run):
+    """Use the frozen, successful run or verified bootstrap for ordinary v2."""
+    jobs = {
+        job.run_id for job in storage.list_jobs(scope_id=scope.id, job_type="scope.run", limit=-1)
+        if job.run_id is not None and job.run_id < run.id and job.status == "completed"
+        and job.acquisition_result_v2 and job.acquisition_result_v2.get("full_success") is True
+        and job.acquisition_result_v2.get("run_id") == f"scope-run-{job.run_id}"
+    }
+    if not jobs and scope.baseline_run_id is None:
+        return None
+    current = storage.list_page_snapshots_for_run(scope.id, run.id)
+    frozen = [snapshot.metadata_json.get("file_comparison_run_ids") for snapshot in current]
+    if not frozen or any(not isinstance(ids, list) or ids != frozen[0] for ids in frozen):
+        return None
+    jobs.intersection_update(frozen[0])
+    if scope.baseline_run_id in frozen[0]:
+        baseline = storage.get_crawl_run(scope.baseline_run_id)
+        if baseline and baseline.scope_id == scope.id and baseline.run_type == "bootstrap" and baseline.status == "completed":
+            jobs.add(baseline.id)
+    history = [s for s in storage.list_scope_page_snapshots(scope.id)
+               if s.run_id in jobs and s.status_code == 200 and s.directory_entries is not None
+               and not s.metadata_json.get("directory_entries_unsupported")]
+    if not history:
+        return None
+    latest = max(s.run_id for s in history)
+    return current, {s.page_id: s for s in history if s.run_id == latest}
+
+
+def scope_run_ordinary_page_changes(storage, scope, run):
+    basis = scope_run_ordinary_page_basis(storage, scope, run)
+    if basis is None:
+        return None
+    current, prior = basis
+    return sum(s.page_id not in prior or compute_hash(_tracking_neutral_compare_text(s)) !=
+               compute_hash(_tracking_neutral_compare_text(prior[s.page_id])) for s in current)
+
+
+def scope_run_has_link_changes(storage, scope, run, archive_backed):
+    snapshots = storage.list_page_snapshots_for_run(scope.id, run.id)
+    history = [s for s in storage.list_scope_page_snapshots(scope.id) if s.run_id < run.id]
+    archived_pages = {s.page_id for s in history if s.metadata_json.get("historical_baseline")}
+    if archive_backed:
+        snapshots = [s for s in snapshots if is_comparable_archive_snapshot(s)]
+        history = [s for s in history if is_comparable_archive_snapshot(s)]
+        absence_basis = archive_absence_basis(storage, scope, snapshots, history, archived_pages) or {}
+    else:
+        basis = scope_run_ordinary_page_basis(storage, scope, run)
+        if basis is not None:
+            current, prior = basis
+            current_links = {_link_identity(url, False) for snapshot in current for url in snapshot.links}
+            prior_links = {_link_identity(url, False) for snapshot in prior.values() for url in snapshot.links}
+            observed_prior = {_link_identity(url, False) for snapshot in current
+                              for url in (prior[snapshot.page_id].links if snapshot.page_id in prior else [])}
+            return bool((current_links - prior_links) or (observed_prior - current_links))
+        absence_basis = {s.page_id: s for s in sorted(history, key=lambda s: (s.run_id, s.id or 0))}
+    if any(_link_changes(snapshots, history, absence_basis, archive_backed)):
+        return True
+    if archive_backed:
+        complete = complete_archive_history(storage, scope, history, archived_pages, archive_comparison_run_ids(snapshots))
+        if complete and len(align_archive_pages(storage, scope, {s.page_id: s for s in snapshots}, complete[-1])) == len(complete[-1]):
+            prior = {_link_identity(url, True) for s in complete[-1].values() for url in s.links}
+            current = {_link_identity(url, True) for s in snapshots for url in s.links}
+            return bool(current - prior)
+    return False
+
+
+def scope_run_archive_page_changes(storage, scope, run):
+    snapshots = [s for s in storage.list_page_snapshots_for_run(scope.id, run.id) if is_comparable_archive_snapshot(s)]
+    history = [s for s in storage.list_scope_page_snapshots(scope.id) if s.run_id < run.id and is_comparable_archive_snapshot(s)]
+    archived_pages = {s.page_id for s in history if s.metadata_json.get("historical_baseline")}
+    complete = complete_archive_history(storage, scope, history, archived_pages, archive_comparison_run_ids(snapshots))
+    if not complete:
+        return None
+    previous = align_archive_pages(storage, scope, {s.page_id: s for s in snapshots}, complete[-1])
+    return sum(
+        s.page_id not in previous or compute_hash(_tracking_neutral_compare_text(s)) != compute_hash(_tracking_neutral_compare_text(previous[s.page_id]))
+        for s in snapshots
+    )
+
+
+def scope_run_archive_file_changes(storage, scope, run):
+    snapshots = [s for s in storage.list_page_snapshots_for_run(scope.id, run.id) if is_comparable_archive_snapshot(s)]
+    history = [s for s in storage.list_scope_page_snapshots(scope.id) if s.run_id < run.id and is_comparable_archive_snapshot(s)]
+    archived_pages = {s.page_id for s in history if s.metadata_json.get("historical_baseline")}
+    complete = complete_archive_history(storage, scope, history, archived_pages, archive_comparison_run_ids(snapshots))
+    basis = archive_absence_basis(storage, scope, snapshots, history, archived_pages)
+    body_parent_keys = {(s.run_id, s.page_id) for directory in complete for s in directory.values()}
+    return archive_file_changes(storage, scope, snapshots, history, basis, body_parent_keys=body_parent_keys)
+
+
 def _page_link_items(
     *,
     scope_id: int,
+    storage: Storage,
+    scope: CrawlScope,
     run: CrawlRun,
     snapshots: list[PageSnapshot],
     history: list[PageSnapshot],
@@ -313,17 +443,16 @@ def _page_link_items(
     Discovery alone is not evidence that the linked body's content changed.
     """
     current = {s.page_id: s for s in snapshots}
-    prior_links = {_link_identity(url, archive_backed) for snapshot in history for url in snapshot.links}
     links_by_snapshot = {snapshot.id: _links_by_identity(snapshot, archive_backed) for snapshot in snapshots}
     current_links = set().union(*links_by_snapshot.values())
-    new_links = current_links - prior_links
-    changed_targets = {
-        pages[page_id].canonical_url
-        for page_id, snapshot in current.items()
-        if page_id in previous
-        and page_id in pages
-        and compute_diff(previous[page_id].content_hash, snapshot.content_hash)[0]
-    }
+    new_links, _ = _link_changes(snapshots, history, absence_basis, archive_backed)
+    changed_targets = set()
+    for page_id, snapshot in current.items():
+        if (page_id in previous and page_id in pages
+                and (compute_hash(_tracking_neutral_compare_text(previous[page_id])) != compute_hash(_tracking_neutral_compare_text(snapshot)) if archive_backed else compute_diff(previous[page_id].content_hash, snapshot.content_hash)[0])):
+            changed_targets.add(pages[page_id].canonical_url)
+            if archive_backed:
+                changed_targets.update(_captured_directory_urls(storage, scope, [snapshot]))
     result = {}
     for snapshot in snapshots:
         page = pages.get(snapshot.page_id)
@@ -918,20 +1047,26 @@ def build_web_listening_manifest_v1(
     if archive_backed:
         snapshots = [s for s in snapshots if is_comparable_archive_snapshot(s)]
         comparison_history = [s for s in prior_snapshots if is_comparable_archive_snapshot(s)]
-    coverage_note = archive_pagination_note(snapshots) if archive_backed else ""
+    coverage_note = archive_pagination_note(storage, scope, snapshots) if archive_backed else ""
     current_pages = {snapshot.page_id: snapshot for snapshot in snapshots}
     previous_pages = {
         snapshot.page_id: snapshot
         for snapshot in sorted(comparison_history, key=lambda snapshot: (snapshot.run_id, snapshot.id or 0))
     }
     absence_basis = (
-        archive_absence_basis(scope, snapshots, comparison_history, archived_pages)
+        archive_absence_basis(storage, scope.model_copy(update={"max_depth": plan.max_depth if plan.max_depth is not None else scope.max_depth}), snapshots, comparison_history, archived_pages)
         if archived_pages else previous_pages
     )
     coverage_allows_absence = absence_basis is not None
+    comparison_scope = scope.model_copy(update={"max_depth": plan.max_depth if plan.max_depth is not None else scope.max_depth})
+    if archive_backed and archived_pages:
+        complete_history = complete_archive_history(storage, comparison_scope, comparison_history, archived_pages, archive_comparison_run_ids(snapshots))
+        previous_pages = align_archive_pages(storage, comparison_scope, current_pages, complete_history[-1]) if complete_history else {}
     pages = {p.id: p for p in storage.list_tracked_pages(scope.id or 0)}
     page_items = _page_link_items(
         scope_id=scope.id or 0,
+        storage=storage,
+        scope=scope,
         run=run,
         snapshots=snapshots,
         history=comparison_history,
@@ -952,7 +1087,7 @@ def build_web_listening_manifest_v1(
     snapshots_by_run_and_page = {
         (snapshot.run_id, snapshot.page_id): snapshot
         for snapshot in (*comparison_history, *snapshots)
-    } if archive_backed else {}
+    }
     if archive_backed:
         file_observations = [o for o in file_observations if o.page_id in current_pages]
         prior_observations = [
@@ -960,20 +1095,22 @@ def build_web_listening_manifest_v1(
         ]
 
     def file_url_for_run(observation: FileObservation) -> str:
-        if archive_backed:
-            return directory_file_url(
-                storage, observation, snapshots_by_run_and_page.get((observation.run_id, observation.page_id)),
-            )
-        return observation.download_url or observation.discovered_url
+        return directory_file_url(
+            storage, observation, snapshots_by_run_and_page.get((observation.run_id, observation.page_id)),
+        )
 
     previous_files = {}
     for observation in sorted(prior_observations, key=lambda o: (o.run_id, o.id or 0)):
         url = file_url_for_run(observation)
-        previous_files[url if archive_backed else observation.file_id] = (observation, url)
+        previous_files[url] = (observation, url)
     has_history = bool(prior_observations or comparison_history)
     prior_discovered_urls = {
         _link_identity(url, archive_backed) for snapshot in comparison_history for url in snapshot.links
     }
+    archive_file_comparison = scope_run_archive_file_changes(
+        storage, scope.model_copy(update={"max_depth": plan.max_depth if plan.max_depth is not None else scope.max_depth}), run
+    ) if archive_backed and archived_pages else None
+    ordinary_digest_changes = scope_run_file_digest_changes(storage, scope, run) if not archive_backed else set()
     discovered_items: list[dict] = []
     downloaded_assets: list[dict] = []
     seen_items: set[str] = set()
@@ -997,9 +1134,9 @@ def build_web_listening_manifest_v1(
             input_paths=input_paths,
             extraction_method=extraction_method,
             generated_text=generated_text,
-            directory_url=observed_url if archive_backed else None,
+            directory_url=observed_url,
         )
-        prior = previous_files.get(observed_url if archive_backed else observation.file_id)
+        prior = previous_files.get(observed_url)
         previous = prior[0] if prior is not None else None
         previous_document = (
             storage.get_document(previous.document_id)
@@ -1009,7 +1146,12 @@ def build_web_listening_manifest_v1(
         if previous is not None:
             previous_document = file_observation_document(storage, previous, previous_document)
         state = "new" if has_history and previous is None and observed_url not in prior_discovered_urls else "existing"
-        if (
+        if archive_file_comparison is not None:
+            if observed_url in archive_file_comparison.changed:
+                state = "changed"
+        elif canonicalize_tracked_url(observed_url) in ordinary_digest_changes:
+            state = "changed"
+        elif (
             previous_document
             and document
             and previous_document.sha256
@@ -1089,7 +1231,7 @@ def build_web_listening_manifest_v1(
             input_paths=input_paths,
             extraction_method=extraction_method,
             generated_text=generated_text,
-            directory_url=url if archive_backed else None,
+            directory_url=url,
         )
         snapshot = current_pages[previous.page_id]
         item.update(
@@ -1107,6 +1249,10 @@ def build_web_listening_manifest_v1(
             seen_items.add(item["item_id"])
 
     for item in page_items:
+        if (item["item_state"] == "existing"
+                and (canonicalize_tracked_url(item["url"]) in ordinary_digest_changes
+                     or (archive_file_comparison is not None and canonicalize_tracked_url(item["url"]) in archive_file_comparison.changed))):
+            item.update(status="changed", item_state="changed")
         if archive_backed and item["item_state"] == "missing":
             previous = previous_files.get(_link_identity(item["url"], archive_backed=True))
             if previous is not None:
@@ -1176,6 +1322,24 @@ def build_web_listening_manifest_v1(
         expected_scope_id=expected_scope_id,
     ).to_dict()
 
+    archive_page_changes = scope_run_archive_page_changes(storage, comparison_scope, run) if archive_backed and archived_pages else None
+    ordinary_changed_files = run.files_changed
+    if not archive_backed:
+        file_terminals = {
+            url: canonicalize_tracked_url(observation.download_url or observation.discovered_url)
+            for observation, url in previous_files.values()
+        }
+        file_terminals.update({
+            file_url_for_run(observation): canonicalize_tracked_url(observation.download_url or observation.discovered_url)
+            for observation in file_observations
+        })
+        ordinary_changed_files = len({
+            file_terminals[item["url"]] for item in discovered_items
+            if item["item_type"] == "file_link" and item["item_state"] in {"new", "changed", "missing"}
+            and item["url"] in file_terminals
+        })
+    changed_items = (archive_page_changes + len(archive_file_comparison.new) + len(archive_file_comparison.changed) + len(archive_file_comparison.missing)
+                     if archive_page_changes is not None and archive_file_comparison is not None else run.pages_changed + ordinary_changed_files)
     payload = {
         "schema_version": SCHEMA_VERSION,
         "manifest_id": f"manifest-{source_id}-{resolved_run_id}",
@@ -1223,7 +1387,7 @@ def build_web_listening_manifest_v1(
             "counts": {
                 "discovered_items": len(discovered_items),
                 "downloaded_assets": len(downloaded_assets),
-                "changed_items": run.pages_changed + run.files_changed,
+                "changed_items": changed_items,
                 "warnings": int(bool(coverage_note)),
                 "errors": 1 if run.error_message else 0,
             },

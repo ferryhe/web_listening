@@ -1662,7 +1662,7 @@ def test_rest_latest_manifest_registers_only_actual_local_exports(tmp_path, monk
     receipts = read_http_budget(default_http_budget_path(), budget["budget_id"])
     if outcome == "unbudgeted":
         assert response.status_code == 200 and operation_id is None
-        assert Path(response.json()["artifact_path"]).name == staged_workflow.build_default_manifest_yaml_path(plan.site_key).name
+        assert Path(response.json()["artifact_path"]).name == staged_workflow.build_default_manifest_yaml_path(f"{plan.site_key}_run_{first_run}").name
         assert "http_budget" not in response.json()["job"]["artifact_summary"]
         assert [item["operation"] for item in receipts] == ["bootstrap"]
         cached = client.get(endpoint, params=query)

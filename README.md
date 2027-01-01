@@ -10,6 +10,8 @@ The 2026-10-28 runtime qualification baseline is Python 3.12.14 with FastAPI 0.1
 
 The repository has a CI workflow and no automated release-publishing workflow. Passing CI or building a wheel does not publish a release. Check the [v3.3.0 GitHub Release page](https://github.com/ferryhe/web_listening/releases/tag/v3.3.0) for its release notes and artifacts.
 
+For the current checkout, follow [Install](#install). The archived release below has a different Python requirement.
+
 ### Install from the v3.3.0 GitHub Release
 
 Download and verify both release archives before installing the wheel in a new Python 3.12 environment. These commands do not migrate an existing installation or modify cron, configuration, or production data:
@@ -27,7 +29,7 @@ python -m pip install './web_listening-3.3.0-py3-none-any.whl[browser,pdf,mcp]'
 python -m playwright install chromium
 ```
 
-The project still declares lower-bound dependencies rather than a complete lock, so resolution can vary by environment. The install example does not claim compatibility across every platform or target site. Version 2.0 changed execution authority and 3.0 changed storage semantics; back up the database, artifact files, and configuration, review existing scopes and migrations, and do not treat installing an older wheel by itself as a data rollback. See the [v3.3.0 release notes](https://github.com/ferryhe/web_listening/releases/tag/v3.3.0) for compatibility and rollback guidance.
+The published wheel does not include the current checkout's uv lock, so resolution can vary by environment. The install example does not claim compatibility across every platform or target site. Version 2.0 changed execution authority and 3.0 changed storage semantics; back up the database, artifact files, and configuration, review existing scopes and migrations, and do not treat installing an older wheel by itself as a data rollback. See the [v3.3.0 release notes](https://github.com/ferryhe/web_listening/releases/tag/v3.3.0) for compatibility and rollback guidance.
 
 The historical Linux cron host could not be reached for this check and remains **unverified**. To recheck it from that host without changing its environment, run:
 
@@ -196,12 +198,12 @@ web-listening extract-pdf --input $download.artifacts.file --output-dir evidence
 
 ### Exploration dependencies and browser cache
 
-Install only the optional pieces these commands need:
+Add the browser and PDF extras to the existing environment. `--inexact` keeps other installed tools such as MCP and pytest:
 
 ```powershell
-python -m pip install -e ".[browser,pdf]"
+uv sync --locked --inexact --extra browser --extra pdf
 $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $env:LOCALAPPDATA 'web-listening\exploration-playwright'
-python -m playwright install chromium
+uv run --no-sync playwright install chromium
 ```
 
 `browser` pins `playwright==1.62.0`; `pdf` pins `pypdf==6.21.3`. Playwright's Python package and bundled Chromium binary are separate installs. Set `PLAYWRIGHT_BROWSERS_PATH` before installing Chromium and in the same shell before using default browser mode, so exploration uses this explicit cache rather than the default shared Playwright cache. `--browser-channel chromium` asks Playwright for its full Chromium channel rather than the bundled headless shell; `chrome` and `msedge` use installed branded channels. Install those browser applications separately if absent. `--headed` shows the browser window. On Linux, install any system libraries required by the selected browser using the platform's normal package manager; the Python extra does not install OS libraries. HTTP mode and file download do not require Playwright or a browser; PDF extraction requires the `pdf` extra.
@@ -362,37 +364,40 @@ This excerpt is from a local CLI replay of the SOA historical fixtures using sep
 
 ## Install
 
-Python 3.12.x is required. Create a fresh environment with an approved 3.12 interpreter.
-
-Linux/macOS:
+The minimum supported Python is **3.13**. Use **3.14** for daily development. The checkout pins 3.14 in `.python-version` and CI builds and tests both versions. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and run these commands from the repository root on Linux, macOS or Windows.
 
 ```bash
-python3.12 -m venv .venv
-source .venv/bin/activate
-python -m pip install -e ".[dev]"
+uv sync --locked --extra dev
+uv run --no-sync python --version
+uv run --no-sync web-listening --help
+uv run --no-sync python -m pytest -q
 ```
 
-Windows PowerShell:
+To test the minimum version, use `uv sync --locked --python 3.13 --extra dev` in a separate checkout. Activate the synced environment with `source .venv/bin/activate` on POSIX or `.venv\Scripts\Activate.ps1` in PowerShell for the bare commands below. Commit `uv.lock` alongside dependency changes. The dev group installs Ruff and packaging tools. The existing `dev` extra supplies the test dependencies, MCP and PDF support.
 
-```powershell
-py -3.12 --version
-py -3.12 -m venv .venv
-.venv\Scripts\Activate.ps1
-python -m pip install -e ".[dev]"
-```
+Use `uv run --no-sync ruff check <files>` and `uv run --no-sync ruff format <files>` on edited Python files. CI checks those files with Ruff and `ruff format --check`, and runs `ruff check --select E9,F63,F7,F82 .` across the repository.
 
-Optional installations are additive:
+By default, `uv sync` makes the environment match the selected extras and removes unselected packages. Use `--inexact` for a one-time add-on that should keep tools already installed. To select both the test dependencies and Playwright in an exact sync, run
 
 ```bash
-# Playwright rendered-browser support
-python -m pip install -e ".[browser]"
-python -m playwright install chromium
-
-# MCP stdio server without the development extra
-python -m pip install -e ".[mcp]"
+uv sync --locked --extra dev --extra browser
+uv run --no-sync playwright install chromium
 ```
 
-There is no `core` extra: `python -m pip install .` installs the base package. BrowserAct is not a project dependency and must not be installed in the project environment; see [Version and Runtime Compatibility](#version-and-runtime-compatibility).
+Use `uv sync --locked --no-dev` for the base package and add `--extra mcp` for the MCP server. There is no `core` extra. BrowserAct uses its own Python 3.12 environment outside the project. See [Version and Runtime Compatibility](#version-and-runtime-compatibility).
+
+### Production qualification
+
+Target Python **3.14** only after both CI jobs pass and the exact production dependencies pass validation on the deployment platform. In a fresh staging checkout, select the same extras as production on the sync command below.
+
+```bash
+uv sync --locked --python 3.14 --no-dev --no-editable
+uv pip check --python .venv
+uv run --no-sync web-listening --help
+uv run --no-sync web-listening list-acquisition-tools --json
+```
+
+Check the installed CLI and each enabled integration before switching. For governed scopes, stage a separate copy of the reviewed Site Skill registry with every `__pycache__` directory excluded. Keep the original registry intact. In Python 3.14 staging, verify each required Site Skill with `inspect-site-skill --package-digest` and its original reviewed digest before the representative offline scope replay. Keep the previous interpreter, wheel, dependencies and data backup available for rollback. The historical Python 3.12 evidence below covers only those recorded builds. Existing Site Skill manifests retain their original runtime labels and reviewed package digests. No deployment runs in this workflow.
 
 CloakBrowser is disabled: no current reader or probe workflow uses the optional `cloakbrowser` extra, and normal project use does not need it. Do not install that extra from general setup guidance. Its unqualified declaration is retained for future, separately authorized qualification work; see [CloakBrowser 0.6.4 dependency and restart assessment](#cloakbrowser-064-dependency-and-restart-assessment).
 
@@ -415,18 +420,19 @@ Discovery, crawling, downloads, SHA-256 deduplication, reports, and manifests do
 
 ### Windows collection machines: run governed Site Skills in WSL
 
-Site Skill registry inspection and governed scope execution require the Linux directory-descriptor APIs used to enforce package and directory boundaries. Native Windows CPython cannot provide those APIs. On Windows, `list-site-skills`, `inspect-site-skill`, and `validate-site-skill` return `registry.unsupported_platform` and exit 1; a governed `preview-execution-plan` returns the same code and exits 2. The diagnostic is also present in `--json` output. Use WSL 2 with a Linux distribution and Python 3.12 for inspection, preview, bootstrap, and runs. Other platforms have not been qualified for this workflow.
+Site Skill registry inspection and governed scope execution require the Linux directory-descriptor APIs used to enforce package and directory boundaries. Native Windows CPython cannot provide those APIs. On Windows, `list-site-skills`, `inspect-site-skill`, and `validate-site-skill` return `registry.unsupported_platform` and exit 1; a governed `preview-execution-plan` returns the same code and exits 2. The diagnostic is also present in `--json` output. Use WSL 2 with a Linux distribution and Python 3.14 for inspection, preview, bootstrap, and runs. Other platforms have not been qualified for this workflow.
 
-From the Windows machine, open an Ubuntu WSL shell with `wsl -d Ubuntu-24.04`. Install Python 3.12 with venv support in that distribution, then install an approved wheel that includes this Windows diagnostic in an isolated environment. The previously released 3.3.0 wheel does not include this fix. Replace the wheel placeholder with the exact path and filename of the approved fixed build, and replace the reviewed input paths with your actual paths. Windows drive `C:\` is available as `/mnt/c/`; keep the state directory on the WSL Linux filesystem and use the same `WL_DATA_DIR` for every command. Obtain an archive of the already reviewed registry from its authoritative source without text conversion. For example, on the Linux system holding that registry, run `tar -czf approved-sites.tar.gz -C /path/to/reviewed/sites .`, then transfer that archive as a binary file to the Windows machine. The archive root must contain the site-key directories. Do not use a Windows Git checkout with automatic line-ending conversion as the archive source: it can change package digests. The exact inspect command below checks the extracted package against the original reviewed digest; stop on a mismatch rather than replacing that digest.
+From the Windows machine, open an Ubuntu WSL shell with `wsl -d Ubuntu-24.04`. Install uv in that distribution, then install an approved wheel that includes this Windows diagnostic in an isolated environment. The previously released 3.3.0 wheel does not include this fix. Replace the wheel placeholder with the exact path and filename of the approved fixed build, and replace the reviewed input paths with your actual paths. Windows drive `C:\` is available as `/mnt/c/`; keep the state directory on the WSL Linux filesystem and use the same `WL_DATA_DIR` for every command. Obtain an archive of the already reviewed registry from its authoritative source without text conversion. For example, on the Linux system holding that registry, run `tar --exclude='__pycache__' -czf approved-sites.tar.gz -C /path/to/reviewed/sites .`, then transfer that archive as a binary file to the Windows machine. This excludes bytecode caches from earlier Python versions while preserving the original reviewed registry. The archive root must contain the site-key directories. Do not use a Windows Git checkout with automatic line-ending conversion as the archive source: it can change package digests. The exact inspect command below checks the extracted package against the original reviewed digest; stop on a mismatch rather than replacing that digest.
 
-Save the following as `monitor.sh` with LF line endings and replace the placeholders. If it was saved with Windows CRLF endings, open WSL and run `sed -i 's/\r$//' monitor.sh` first; then run `bash monitor.sh`. The script stops at the first failed prerequisite.
+Save the following as `monitor.sh` with LF line endings and replace the placeholders. If it was saved with Windows CRLF endings, open WSL and run `sed -i 's/\r$//' monitor.sh` first; then run `bash monitor.sh`. The script stops at the first failed prerequisite. It leaves your existing Python 3.12 environment available and installs the specified wheel again each time, including for a revised wheel with the same version.
 
 ```bash
 set -euo pipefail
-python3.12 -m venv "$HOME/web-listening-venv"
-. "$HOME/web-listening-venv/bin/activate"
+uv venv --allow-existing --python 3.14 "$HOME/web-listening-venv-3.14"
+. "$HOME/web-listening-venv-3.14/bin/activate"
 WHEEL_PATH="/mnt/c/path/to/<approved-fixed-wheel-filename>.whl"
-python -m pip install --force-reinstall "$WHEEL_PATH"
+uv pip install --reinstall-package web-listening "$WHEEL_PATH"
+uv pip check
 export WL_DATA_DIR="$HOME/web-listening-state"
 export WL_DB_PATH="$WL_DATA_DIR/web_listening.db"
 export WL_DOWNLOADS_DIR="$WL_DATA_DIR/downloads"
@@ -775,8 +781,8 @@ Compatibility inventory last broadly reviewed on **2026-09-05**; MCP qualificati
 
 | Component | Compatibility policy / observation |
 |---|---|
-| `web-listening` | `3.2.0` |
-| Python | Declared `>=3.12,<3.13`; verified with 3.12.3 |
+| `web-listening` | `3.3.0` |
+| Python | Declared `>=3.13,<3.15`. CI covers 3.13 and 3.14. Development defaults to 3.14. See [Production qualification](#production-qualification). |
 | FastAPI | Project environment verified at 0.139.2 |
 | MCP | Declared `>=1.28.1,<2.0.0`; 1.28.1 baseline and 1.30.0 compatibility qualified for Linux/amd64 Python 3.12.14 with FastAPI 0.139.2; 2.x not qualified |
 | BrowserAct | Supported inspection contract is exact isolated `browser-act-cli==1.0.6`; 1.4.5 and 1.5.0 are observed upstream releases but remain unqualified |
@@ -888,7 +894,7 @@ Resume adoption only after the shared WebSocket completion/cleanup limitation is
 
 ### Playwright 1.62.0 qualification
 
-**Conclusion: adopt.** The committed, canonical [Windows AMD64 evidence](docs/testing/fixtures/playwright-1.62.0-qualification.win32-x86_64.json) was produced in an isolated Python 3.12.14 environment, matching the project's supported Python range. The evidence qualifies only the exact package/browser pair for that platform; it does not itself grant runtime read authority or authorize a production cache install. Version 3.2 separately adopts that pair behind the compiled-plan gateway boundary. No public live canary was run.
+**Conclusion: adopt.** The committed, canonical [Windows AMD64 evidence](docs/testing/fixtures/playwright-1.62.0-qualification.win32-x86_64.json) was produced in an isolated Python 3.12.14 environment, matching the project's supported Python range at that time. The evidence qualifies only the exact package/browser pair for that platform; it does not itself grant runtime read authority or authorize a production cache install. Version 3.2 separately adopts that pair behind the compiled-plan gateway boundary. No public live canary was run.
 
 The exact evidence is Playwright `1.62.0`, wheel `playwright-1.62.0-py3-none-win_amd64.whl` (`92c0d98ed04eb35af557b709875edba415b1f548bdb22ddb5bb3e1e6c835c2f1`), resolved `greenlet==3.5.5`, `pyee==13.0.1`, and `typing-extensions==4.16.0`. Its matching Chromium artifacts are Playwright revision `1234`, Chrome for Testing `151.0.7922.34` at `chromium-1234/chrome-win64/chrome.exe` (SHA-256 `409805a16d6416087e6b2f778df1cf8f7bbb267d6b99f6b5bb0a618eace234f2`), and the headless runtime actually launched by the harness at `chromium_headless_shell-1234/chrome-headless-shell-win64/chrome-headless-shell.exe` (SHA-256 `ce4635cd0e5dc0e21494542a701f347e91c1f1d821970578d97ed8df4ced50ef`). The fixture carries its own canonical SHA-256 and rejects identity tampering in the focused tests.
 
@@ -919,11 +925,11 @@ The upstream 1.62 release pairs this browser build and adds JavaScript/Node `Abo
 
 ### Governed browser reader enablement and rollback
 
-Install the optional runtime only in the intended project environment; this command does not install or upgrade a browser binary automatically:
+Add the browser extra in the intended project environment. `--inexact` keeps other installed tools such as MCP and pytest. Install the browser binary separately:
 
 ```powershell
-py -3.12 -m pip install -e ".[browser]"
-py -3.12 -m playwright install chromium
+uv sync --locked --inexact --extra browser
+uv run --no-sync playwright install chromium
 ```
 
 The second command is an explicit operator action and must use the cache chosen for that environment. A capture is enabled only when a reviewed scope resolves a Site Skill recipe whose compiled executor is `browser_rendered`. The staged compiler then seals the exact plan step and gateway into the adapter. A URL, `fetch_mode`, ordinary config, acquisition probe, qualification fixture, or installed browser cannot prepare that authority. The browser never follows the target network itself: the gateway performs the main-document request and all redirects, then the adapter fulfills the final navigation from those bounded bytes and aborts subresources.

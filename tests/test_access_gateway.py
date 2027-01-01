@@ -5,12 +5,12 @@ import copy
 import ssl
 import threading
 from collections import deque
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Callable, Iterator, Mapping
 
 import pytest
 
@@ -44,7 +44,6 @@ from web_listening.contracts.site_diagnostic import (
     canonical_json,
     canonical_sha256,
 )
-
 
 ORIGIN = normalize_origin("https://example.com")
 OTHER_ORIGIN = normalize_origin("https://other.example")
@@ -84,7 +83,7 @@ def identity() -> DiagnosticIdentity:
 
 class ManualClock:
     def __init__(self) -> None:
-        self._value = datetime(2026, 8, 20, 12, tzinfo=timezone.utc)
+        self._value = datetime(2026, 8, 20, 12, tzinfo=UTC)
         self._lock = threading.Lock()
 
     def __call__(self) -> datetime:
@@ -524,7 +523,7 @@ def test_policy_cache_key_hit_expiry_and_explicit_invalidation() -> None:
 
 
 def test_reject_policy_expiry_between_cache_check_and_decision_is_typed() -> None:
-    start = datetime(2026, 8, 21, 12, tzinfo=timezone.utc)
+    start = datetime(2026, 8, 21, 12, tzinfo=UTC)
     moments = iter(
         [
             start,
@@ -1059,6 +1058,7 @@ def test_same_origin_concurrency_respects_pacing_and_hard_budget() -> None:
             "https://example.com/robots.txt": [response(404)],
             "https://example.com/a": [response(200)],
             "https://example.com/b": [response(200)],
+            "https://example.com/c": [response(200)],
         }
     )
     access = gateway(

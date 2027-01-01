@@ -1,5 +1,10 @@
 # Project Status
 
+## Issue #110 concurrent SQLite initialization
+
+- Two independent Storage connections reproduced a duplicate `attempt_id` column error on both fresh and legacy databases at baseline `9786019`. Initialization now continues after a duplicate column error only when a fresh schema read confirms the expected column. Other migration errors still propagate.
+- The Windows Python 3.14 storage and historical archive suite passed 64 tests. The new regression checks the schema, index, retained legacy site, read-only opening, and repeated reopening.
+
 ## Python 3.13 and 3.14 environment (2027-01-01)
 
 - Base `16ca161`, branch `codex/python-314-uv`. Normal scope across packaging, CLI installation, optional dependencies and CI. Preserve wheel metadata, MCP 1.x, CLI JSON, registry digests, browser isolation and the full offline suite. The prior source required 3.12. The deployed interpreter is unverified.

@@ -115,9 +115,11 @@ def _has_historical_baselines(conn: sqlite3.Connection) -> bool:
     table = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'historical_baseline_imports'"
     ).fetchone()
-    return table is not None and conn.execute(
-        "SELECT 1 FROM historical_baseline_imports LIMIT 1"
-    ).fetchone() is not None
+    return (
+        table is not None
+        and conn.execute("SELECT 1 FROM historical_baseline_imports LIMIT 1").fetchone()
+        is not None
+    )
 
 
 def probe_historical_baselines(db_path: Path) -> bool:
@@ -2081,12 +2083,23 @@ class Storage:
         self._commit()
 
     def _ensure_column(self, table_name: str, column_name: str, column_sql: str):
-        rows = self.conn.execute(f"PRAGMA table_info({table_name})").fetchall()
-        existing = {row["name"] for row in rows}
-        if column_name not in existing:
+        table_info = f"PRAGMA table_info({table_name})"
+        if any(
+            row["name"] == column_name
+            for row in self.conn.execute(table_info).fetchall()
+        ):
+            return
+        try:
             self.conn.execute(
                 f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_sql}"
             )
+        except sqlite3.OperationalError as exc:
+            # Another initializer can add the column after the first schema read.
+            if str(exc) != f"duplicate column name: {column_name}" or not any(
+                row["name"] == column_name
+                for row in self.conn.execute(table_info).fetchall()
+            ):
+                raise
 
     def close(self):
         close_failure: BaseException | None = None
@@ -3211,12 +3224,20 @@ class Storage:
         ).fetchone()
         return row["original_bytes"] if row else None
 
-    def save_historical_baseline(self, receipt: dict, originals: dict[int, bytes]) -> None:
+    def save_historical_baseline(
+        self, receipt: dict, originals: dict[int, bytes]
+    ) -> None:
         if not self.execution_transaction_owned_by_current_thread:
-            raise RuntimeError("historical baseline writes require an execution transaction")
+            raise RuntimeError(
+                "historical baseline writes require an execution transaction"
+            )
         self.conn.execute(
             "INSERT INTO historical_baseline_imports (scope_id, run_id, receipt_json) VALUES (?, ?, ?)",
-            (receipt["scope_id"], receipt["run_id"], json.dumps(receipt, ensure_ascii=False)),
+            (
+                receipt["scope_id"],
+                receipt["run_id"],
+                json.dumps(receipt, ensure_ascii=False),
+            ),
         )
         self.conn.executemany(
             "INSERT INTO historical_baseline_pages (snapshot_id, original_bytes) VALUES (?, ?)",

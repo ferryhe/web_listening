@@ -388,10 +388,10 @@ Use `uv sync --locked --no-dev` for the base package and add `--extra mcp` for t
 
 ### Production qualification
 
-Target Python **3.14** only after both CI jobs pass and the exact production dependencies pass validation on the deployment platform. In a fresh staging checkout, select the same extras as production on the sync command below.
+Target Python **3.14** only after both CI jobs pass and the exact production dependencies pass validation on the deployment platform. In a fresh staging checkout, use the same extras as the target environment. The example includes the browser, PDF and MCP extras. Add or omit extras to match the enabled integrations. Omit all `--extra` flags for a base-only deployment.
 
 ```bash
-uv sync --locked --python 3.14 --no-dev --no-editable
+uv sync --locked --python 3.14 --no-dev --no-editable --extra browser --extra pdf --extra mcp
 uv pip check --python .venv
 uv run --no-sync web-listening --help
 uv run --no-sync web-listening list-acquisition-tools --json

@@ -258,7 +258,7 @@ def _read_tree(
         return files
 
     seen: dict[str, str] = {}
-    cached_source_identities: dict[str, tuple[int, int, int, int, int, int]] = {}
+    cached_sources: dict[str, tuple[tuple[int, int, int, int, int, int], bytes]] = {}
     hashed_files: dict[str, tuple[tuple[int, int, int, int, int, int], bytes]] = {}
 
     def inspect_runtime_cache(
@@ -477,11 +477,12 @@ def _read_tree(
                             )
                         )
                         continue
-                    previous_identity = cached_source_identities.get(source_relative)
-                    if (
-                        previous_identity is not None
-                        and previous_identity != source_identity
-                    ):
+                    cached_source = (
+                        source_identity,
+                        hashlib.sha256(source_bytes).digest(),
+                    )
+                    previous_source = cached_sources.get(source_relative)
+                    if previous_source is not None and previous_source != cached_source:
                         diagnostics.append(
                             _diagnostic(
                                 "path.tree_changed",
@@ -490,7 +491,7 @@ def _read_tree(
                             )
                         )
                         continue
-                    cached_source_identities[source_relative] = source_identity
+                    cached_sources[source_relative] = cached_source
             if _identity(os.fstat(cache_fd)) != _identity(before):
                 diagnostics.append(
                     _diagnostic(
@@ -624,10 +625,10 @@ def _read_tree(
                 finally:
                     os.close(child_fd)
             elif stat.S_ISREG(entry_before.st_mode):
-                cached_source_identity = cached_source_identities.get(relative)
+                cached_source = cached_sources.get(relative)
                 if (
-                    cached_source_identity is not None
-                    and _identity(entry_before) != cached_source_identity
+                    cached_source is not None
+                    and _identity(entry_before) != cached_source[0]
                 ):
                     diagnostics.append(
                         _diagnostic(
@@ -745,10 +746,8 @@ def _read_tree(
                     _identity(entry_after),
                 )
                 if len(set(identities)) != 1 or (
-                    cached_source_identity is not None
-                    and any(
-                        identity != cached_source_identity for identity in identities
-                    )
+                    cached_source is not None
+                    and (identities[-1], hashlib.sha256(data).digest()) != cached_source
                 ):
                     diagnostics.append(
                         _diagnostic(
